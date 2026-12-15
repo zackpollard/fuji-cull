@@ -976,9 +976,8 @@ func (p *Prefetcher) Run() {
 			p.fetching = len(targets)
 			p.mu.Unlock()
 
-			if !p.partsOK() {
-				p.closePartsServer() // one-shot pulls need the device claim
-			}
+			// fetchBatch releases the partial-read session itself if it
+			// takes the one-shot path (fetchWhole).
 			p.fetchBatch(targets)
 
 			p.mu.Lock()
@@ -1761,6 +1760,23 @@ func partialReadable(sizes []int64) bool {
 	return true
 }
 
+// fetchWhole pulls items with one-shot whole-object transfers. That is a
+// separate aft process, and it has to claim the device for itself — which it
+// cannot do while the shared partial-read session is holding it. On macOS the
+// refusal does not even read as "busy": it is "device not found", so the
+// busy-retry in mtpcli never fires and the pull just fails, identically, on
+// every attempt. Release the session first; the next partial read reopens it.
+//
+// Every one-shot pull made while partial reads are available must come through
+// here. An import is the case that bit: its earlier chunks ride the session and
+// leave it open, so the first file past streamPartialLimit — a 5.9 GB clip —
+// failed all three rounds while the camera served everything else, and only
+// pulled at all when the viewer's stream teardown happened to free the claim.
+func (p *Prefetcher) fetchWhole(ctx context.Context, items []fetchItem) error {
+	p.closePartsServer()
+	return p.backend.Fetch(ctx, items)
+}
+
 // fetchItemsViaParts pulls full files through the persistent partial-read
 // session in 8 MB chunks, writing progressively so incremental promotion
 // still hands each file over the moment its bytes land. Cancellation stops
@@ -1923,7 +1939,7 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 	fetchDone := make(chan error, 1)
 	go func() {
 		if !useParts {
-			fetchDone <- p.backend.Fetch(fctx, items)
+			fetchDone <- p.fetchWhole(fctx, items)
 			return
 		}
 		err := p.fetchItemsViaParts(fctx, items, sizes)
@@ -1935,8 +1951,7 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 		// session and finish the job the way we know works.
 		if err != nil && fctx.Err() == nil {
 			log.Printf("prefetch: partial-read session came up short (%v) — retrying batch with one-shot pulls", err)
-			p.closePartsServer()
-			err = p.backend.Fetch(fctx, items)
+			err = p.fetchWhole(fctx, items)
 		}
 		fetchDone <- err
 	}()

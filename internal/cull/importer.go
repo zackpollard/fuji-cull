@@ -591,7 +591,9 @@ func (im *Importer) copyPhase(app *App, dest string, keepers []keeperFile, total
 					im.update(func(s *ImportStatus) { s.Camera.Bytes = b })
 				})
 			} else {
-				fetchErr = app.backend.Fetch(ctx, items)
+				// Earlier chunks left the partial-read session holding the
+				// device; a one-shot pull cannot claim it until that is let go.
+				fetchErr = app.prefetch.fetchWhole(ctx, items)
 			}
 			cancel()
 			if fetchErr != nil {
