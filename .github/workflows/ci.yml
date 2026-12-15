@@ -7,7 +7,9 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: 26.04's libmpv pkg-config emits
+    # -fno-strict-overflow, which cgo's flag allowlist rejects.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -23,7 +25,10 @@ jobs:
       - run: go test ./...
 
   appimage:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: 26.04's libmpv pkg-config emits -fno-strict-overflow,
+    # which cgo's flag allowlist rejects; and an AppImage only runs where glibc
+    # is at least what it was built against, so the build image is a support floor.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -44,7 +49,9 @@ jobs:
           path: dist/appimage/*.AppImage
 
   macos:
-    runs-on: macos-14
+    # macos-14 runners are retired. 15 is the oldest left; Homebrew's bottles
+    # there target macOS 15, so that is the bundle's effective floor.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
