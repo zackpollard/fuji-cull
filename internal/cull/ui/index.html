@@ -218,6 +218,8 @@
   #importPanel button.primary { border-color: var(--keep); color: var(--keep); }
   #importPanel button.primary:hover { background: var(--keep); color: #06130b; }
   #importPanel button:hover { border-color: var(--fg); color: var(--fg); }
+  #importPanel button.danger { border-color: var(--reject-dim); color: var(--reject); margin-right: auto; }
+  #importPanel button.danger:hover, #importPanel button.danger.armed { background: var(--reject); border-color: var(--reject); color: #1a0703; }
   #importPanel .progress { display: none; flex-direction: column; gap: 11px; }
   #importPanel .progress.show { display: flex; }
   #importPanel .bar { height: 6px; background: var(--bg); border: 1px solid var(--line); }
@@ -429,6 +431,7 @@
           <span class="error" id="impError"></span>
         </div>
         <div class="actions">
+          <button class="danger" id="impClearKeeps" title="Clear every keep on the card — or press Shift+C twice anywhere. U undoes it.">CLEAR ALL KEEPS</button>
           <button id="impClose">CLOSE</button>
           <button class="primary" id="impGo">START IMPORT</button>
         </div>
@@ -1477,11 +1480,71 @@ async function decide(decision) {
 async function undo() {
   const u = undoStack.pop();
   if (!u) { toast("nothing to undo"); return; }
+  if (u.batch) {
+    try {
+      await api("/api/decisions", { ids: u.batch, decision: "keep" });
+      for (const id of u.batch) decisions[id] = "keep";
+      decorate();
+      toast("restored " + u.batch.length + " keeps");
+    } catch (e) {
+      undoStack.push(u); // the list of what was cleared is the only copy
+      toast("undo failed: " + e.message);
+    }
+    return;
+  }
   const s = shots[u.index];
   if (u.prev) decisions[s.id] = u.prev; else delete decisions[s.id];
   try { await api("/api/decision", { id: s.id, decision: u.prev || "clear" }); }
   catch (e) { toast("save failed: " + e.message); }
   nav(u.index);
+}
+
+/* "Clear all keeps" takes two presses, because it is the one action that can
+   throw away a whole cull: the first says what would go, the second clears,
+   and U puts every one back. Any other key, or five seconds, disarms it. */
+/* The confirming press must come a beat after the arming one: two deliberate
+   presses, not a bounce, a doubled event or a twitch. Presses inside that gap
+   are ignored, and only one clear is ever in flight. */
+const CLEAR_CONFIRM_GAP_MS = 300;
+let clearArmedUntil = 0, clearArmedAt = 0, clearBusy = false, lastPending = null, clearArmTimer;
+function disarmClear() {
+  clearArmedUntil = 0;
+  clearTimeout(clearArmTimer);
+  renderClearButton();
+}
+function renderClearButton() {
+  const b = $("impClearKeeps");
+  const armed = Date.now() < clearArmedUntil;
+  b.textContent = armed ? "CONFIRM CLEAR" : "CLEAR ALL KEEPS";
+  b.classList.toggle("armed", armed);
+}
+async function clearKeeps(fromButton) {
+  if (clearBusy) return;
+  if (Date.now() >= clearArmedUntil) {
+    let n = 0;
+    for (const s of shots) if (decisions[s.id] === "keep") n++;
+    if (!n) { toast("no keeps to clear"); return; }
+    const p = lastPending ? lastPending.shots : 0;
+    toast("clear all " + n + " keeps? " + (p ? p + " not imported yet. " : "all already imported. ")
+      + (fromButton ? "Click again to confirm" : "Shift+C again to confirm"));
+    clearArmedAt = Date.now();
+    clearArmedUntil = clearArmedAt + 5000;
+    clearTimeout(clearArmTimer);
+    clearArmTimer = setTimeout(disarmClear, 5000);
+    renderClearButton();
+    return;
+  }
+  if (Date.now() - clearArmedAt < CLEAR_CONFIRM_GAP_MS) return;
+  disarmClear();
+  clearBusy = true;
+  try {
+    const r = await api("/api/clearkeeps", {});
+    for (const id of r.cleared) delete decisions[id];
+    if (r.cleared.length) undoStack.push({ batch: r.cleared });
+    decorate();
+    toast("cleared " + r.cleared.length + " keeps — U to undo");
+  } catch (e) { toast("clearing keeps failed: " + e.message); }
+  finally { clearBusy = false; }
 }
 
 function nextUndecided() {
@@ -1515,6 +1578,7 @@ async function poll() {
     // "keep" is a queue: say what this run would actually send, and only offer
     // the re-import escape hatch when something is actually being held back.
     const pend = st.pending;
+    lastPending = pend || null;
     if (pend) {
       $("impPending").textContent = pend.imported
         ? pend.shots + " shots  (" + pend.imported + " already imported — skipped)"
@@ -1617,6 +1681,7 @@ function renderImport() {
 }
 $("importBtn").onclick = openImport;
 $("impClose").onclick = closeImport;
+$("impClearKeeps").onclick = () => clearKeeps(true);
 $("impGo").onclick = async () => {
   try {
     await api("/api/import", { dest: $("impDest").value.trim(), album: $("impAlbum").value.trim(),
@@ -1632,6 +1697,9 @@ document.addEventListener("keydown", e => {
     return;
   }
   const k = e.key.toLowerCase();
+  const shiftOnly = e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+  const clearKey = shiftOnly && (k === "c" || k === "e");
+  if (clearArmedUntil && !clearKey && k !== "shift") disarmClear();
   if (["arrowleft", "arrowright", " "].includes(k) || (gridOpen && ["arrowup", "arrowdown"].includes(k))) e.preventDefault();
   switch (k) {
     /* WASD cluster: navigate, keep, reject, clear with one hand
@@ -1644,7 +1712,10 @@ document.addEventListener("keydown", e => {
     case "end": nav(shots.length - 1); break;
     case "k": case "w": decide("keep"); break;
     case "x": case "s": decide("reject"); break;
-    case "c": case "e": decide(""); break;
+    case "c": case "e":
+      if (clearKey) { if (!e.repeat) clearKeeps(false); }
+      else decide("");
+      break;
     case "u": undo(); break;
     case "g": nextUndecided(); break;
     case "t": toggleGrid(); break;

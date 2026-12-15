@@ -465,6 +465,52 @@ func (a *App) handler() http.Handler {
 		writeJSON(w, map[string]any{"counts": a.counts()})
 	})
 
+	// Bulk form of /api/decision — what undoing "clear all keeps" sends. Shots
+	// the catalog no longer has (a rescan since) are skipped and not counted,
+	// rather than failing the shots that are still there.
+	mux.HandleFunc("POST /api/decisions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IDs      []string `json:"ids"`
+			Decision string   `json:"decision"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Decision == "clear" {
+			req.Decision = ""
+		}
+		if req.Decision != "" && req.Decision != "keep" && req.Decision != "reject" {
+			http.Error(w, "decision must be keep, reject or clear", http.StatusBadRequest)
+			return
+		}
+		known := make([]string, 0, len(req.IDs))
+		for _, id := range req.IDs {
+			if a.catalog.Get(id) != nil {
+				known = append(known, id)
+			}
+		}
+		if err := a.SetDecisions(known, req.Decision); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"applied": len(known), "counts": a.counts()})
+	})
+
+	// Clears every keep on the card. Returns the cleared IDs so a client can
+	// offer an undo through /api/decisions. Clients confirm before calling.
+	mux.HandleFunc("POST /api/clearkeeps", func(w http.ResponseWriter, r *http.Request) {
+		ids, err := a.ClearKeeps()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if ids == nil {
+			ids = []string{} // [] not null: every client decodes a list
+		}
+		writeJSON(w, map[string]any{"cleared": ids, "counts": a.counts()})
+	})
+
 	mux.HandleFunc("POST /api/cursor", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Index int `json:"index"`

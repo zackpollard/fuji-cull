@@ -432,21 +432,45 @@ func (s *Session) legacyIDsForLocked(ck, actedID string) []string {
 
 // SetDecision records a local decision; decision "" clears it (a tombstone).
 func (s *Session) SetDecision(id, decision string) error {
-	s.mu.Lock()
-	ck := s.canonicalForLocked(id)
-	r := record{HLC: s.nextHLCLocked(), SV: 0}
-	if decision == "" {
-		r.Del = true
-	} else {
-		r.D = decision
+	return s.SetDecisions([]string{id}, decision)
+}
+
+// SetDecisions records the same decision for many shots at once — clearing
+// every keep, and undoing that. Each canonical key still gets its own record
+// and journal line, exactly as if set one by one, so replay and sync see
+// nothing new; what changes is one lock and one syncer wake instead of one per
+// shot. Twins sharing a canonical key are written once.
+func (s *Session) SetDecisions(ids []string, decision string) error {
+	if len(ids) == 0 {
+		return nil
 	}
-	s.data.Records[ck] = r
-	s.projectLocked(ck, r, id)
-	err := s.appendJournalLocked(ck, id, r)
-	if err != nil {
+	s.mu.Lock()
+	journalErr := error(nil)
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		ck := s.canonicalForLocked(id)
+		if seen[ck] {
+			continue
+		}
+		seen[ck] = true
+		r := record{HLC: s.nextHLCLocked(), SV: 0}
+		if decision == "" {
+			r.Del = true
+		} else {
+			r.D = decision
+		}
+		s.data.Records[ck] = r
+		s.projectLocked(ck, r, id)
+		if journalErr == nil {
+			journalErr = s.appendJournalLocked(ck, id, r)
+		}
+	}
+	var err error
+	if journalErr != nil {
 		// Never lose a decision to a journal problem: fall back to the
-		// whole-file write, which is what this always used to do.
-		log.Printf("session: journal append failed (%v) — writing the full snapshot", err)
+		// whole-file write, which is what this always used to do. It holds
+		// every record above, journalled or not.
+		log.Printf("session: journal append failed (%v) — writing the full snapshot", journalErr)
 		err = s.saveLocked()
 	} else {
 		s.dirty = true

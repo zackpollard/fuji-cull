@@ -2,6 +2,7 @@ package pro.zackpollard.fujicull
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -74,6 +75,18 @@ class Api(private val base: String, private val key: String = "") {
 
     suspend fun decide(id: String, decision: String) = withContext(Dispatchers.IO) {
         post("/api/decision", JSONObject().put("id", id).put("decision", decision.ifEmpty { "clear" }))
+    }
+
+    /** Clears every keep on the card; returns the shots it cleared, for an undo. */
+    suspend fun clearKeeps(): List<String> = withContext(Dispatchers.IO) {
+        val arr = JSONObject(post("/api/clearkeeps", JSONObject())).getJSONArray("cleared")
+        List(arr.length()) { arr.getString(it) }
+    }
+
+    /** One decision for many shots at once — how a clear of all keeps is undone. */
+    suspend fun setDecisions(ids: List<String>, decision: String) = withContext(Dispatchers.IO) {
+        post("/api/decisions", JSONObject().put("ids", JSONArray(ids))
+            .put("decision", decision.ifEmpty { "clear" }))
     }
 
     suspend fun startImport(dest: String, album: String, reimport: Boolean = false) = withContext(Dispatchers.IO) {

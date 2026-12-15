@@ -293,6 +293,23 @@ final class GridModel: ObservableObject {
         Task { await api?.decide(shot.id, d) }
     }
 
+    /// Clears every keep on the card. Returns the shots cleared, for an undo,
+    /// or nil when the engine did not do it.
+    func clearKeeps() async -> [String]? {
+        guard let api, let r = await api.clearKeeps(), let ids = r.cleared else { return nil }
+        for id in ids { decisions[id] = nil }
+        counts = r.counts
+        return ids
+    }
+
+    /// Puts back the keeps a clearKeeps removed.
+    func restoreKeeps(_ ids: [String]) async -> Bool {
+        guard let api, let r = await api.setDecisions(ids, "keep") else { return false }
+        for id in ids { decisions[id] = "keep" }
+        counts = r.counts
+        return true
+    }
+
     func retry(_ id: String) { Task { await api?.retryShot(id) } }
     func loadVideo(_ id: String) { Task { await api?.loadVideo(id) } }
     /// Fold a client-side event into the engine log — the one place the

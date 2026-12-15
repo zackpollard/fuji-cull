@@ -2,6 +2,7 @@ package cull
 
 import (
 	"context"
+	"log"
 	"os"
 	"strings"
 
@@ -58,6 +59,31 @@ func (a *App) Decisions() map[string]string { return a.session.Decisions() }
 
 // SetDecision records keep/reject/"" for a shot.
 func (a *App) SetDecision(id, decision string) error { return a.session.SetDecision(id, decision) }
+
+// SetDecisions applies one decision to many shots at once ("" clears) — how an
+// undo of ClearKeeps puts every keep back in one step.
+func (a *App) SetDecisions(ids []string, decision string) error {
+	return a.session.SetDecisions(ids, decision)
+}
+
+// ClearKeeps clears every keep on the card and returns the shots it cleared, so
+// the caller can offer an undo (SetDecisions(ids, "keep")). Only catalogued
+// shots count: those are the keeps a person can see and an import would send,
+// so the number a UI asks to confirm is the number that goes. Rejects stay.
+func (a *App) ClearKeeps() ([]string, error) {
+	d := a.session.Decisions()
+	var ids []string
+	for _, s := range a.catalog.Shots {
+		if d[s.ID] == "keep" {
+			ids = append(ids, s.ID)
+		}
+	}
+	if err := a.session.SetDecisions(ids, ""); err != nil {
+		return nil, err
+	}
+	log.Printf("decisions: cleared all %d keeps", len(ids))
+	return ids, nil
+}
 
 // Cursor returns the persisted cursor index.
 func (a *App) Cursor() int { return a.session.Cursor() }

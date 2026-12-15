@@ -12,8 +12,19 @@ struct ImportView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reimport = false
     @State private var albumName: String = ""
+    // "clear all keeps": confirmed first, then undoable while this sheet is open
+    @State private var confirmClear = false
+    @State private var lastCleared: [String]?
+    @State private var clearNote = ""
 
     private var keepers: Int { model.counts["keep"] ?? 0 }
+    private var clearMessage: String {
+        let notImported = model.pendingImport?.shots ?? keepers
+        return (notImported > 0
+                ? "\(notImported) of them are not imported yet. "
+                : "All of them are already imported. ")
+            + "You can undo this until you close this sheet."
+    }
     private var status: ImportStatus? { model.importStatus }
     private var running: Bool { status?.running ?? false }
 
@@ -92,6 +103,50 @@ struct ImportView: View {
                         }
                     }
                 }
+
+                // Clearing every keep sits with the import it usually follows;
+                // its undo takes its place for as long as this sheet is open.
+                Section {
+                    if let cleared = lastCleared {
+                        Button {
+                            Task {
+                                if await model.restoreKeeps(cleared) {
+                                    lastCleared = nil
+                                    clearNote = "Restored \(cleared.count) keeps"
+                                } else {
+                                    clearNote = "Undo failed — the engine did not answer"
+                                }
+                            }
+                        } label: {
+                            Label("Undo clear (\(cleared.count) keeps)", systemImage: "arrow.uturn.backward")
+                        }
+                    } else {
+                        Button(role: .destructive) { confirmClear = true } label: {
+                            Label("Clear all keeps", systemImage: "xmark.circle")
+                        }
+                        .disabled(keepers == 0)
+                    }
+                    if !clearNote.isEmpty {
+                        Text(clearNote).font(.footnote).foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("Unmarks every kept shot so the next event starts clean. Rejects are left alone.")
+                }
+            }
+            .alert("Clear all \(keepers) keeps?", isPresented: $confirmClear) {
+                Button("Clear", role: .destructive) {
+                    Task {
+                        if let ids = await model.clearKeeps() {
+                            lastCleared = ids
+                            clearNote = "Cleared \(ids.count) keeps"
+                        } else {
+                            clearNote = "Clearing keeps failed — the engine did not answer"
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(clearMessage)
             }
             .navigationTitle("Import")
             .navigationBarTitleDisplayMode(.inline)

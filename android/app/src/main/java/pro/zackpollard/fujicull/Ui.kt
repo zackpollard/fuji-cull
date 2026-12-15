@@ -43,6 +43,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -491,6 +492,11 @@ private fun CullScreen(
     var pendingShots by remember { mutableStateOf(0) }
     var alreadyImported by remember { mutableStateOf(0) }
     var showImport by remember { mutableStateOf(false) }
+    // "clear all keeps": asked to confirm, then undoable until the import
+    // dialog it lives in closes
+    var confirmClear by remember { mutableStateOf(false) }
+    var lastCleared by remember { mutableStateOf<List<String>>(emptyList()) }
+    var clearNote by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val poll = remember(api) { PollReporter(api, scope) }
 
@@ -834,7 +840,61 @@ private fun CullScreen(
                 // Stays open: this is the only place the progress lanes are
                 // drawn, and closing on start hid the whole import.
             },
-            onCancel = { showImport = false },
+            onCancel = {
+                showImport = false
+                lastCleared = emptyList() // undo is offered for this dialog only
+                clearNote = ""
+            },
+            keeps = decisions.value.count { it.value == "keep" },
+            canUndoClear = lastCleared.isNotEmpty(),
+            clearNote = clearNote,
+            onClearKeeps = { confirmClear = true },
+            onUndoClear = {
+                val ids = lastCleared
+                scope.launch {
+                    runCatching { api.setDecisions(ids, "keep") }
+                        .onSuccess {
+                            decisions.value = decisions.value.toMutableMap().apply { ids.forEach { put(it, "keep") } }
+                            lastCleared = emptyList()
+                            clearNote = "restored ${ids.size} keeps"
+                        }
+                        .onFailure { clearNote = "undo failed: ${it.message}" }
+                }
+            },
+        )
+    }
+
+    if (confirmClear) {
+        val keeps = decisions.value.count { it.value == "keep" }
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            containerColor = Panel,
+            title = { Text("Clear all $keeps keeps?") },
+            text = {
+                Text(
+                    (if (pendingShots > 0) "$pendingShots of them are not imported yet. "
+                    else "All of them are already imported. ") +
+                        "You can undo this until you close the import dialog.",
+                    color = Dim,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    scope.launch {
+                        runCatching { api.clearKeeps() }
+                            .onSuccess { ids ->
+                                decisions.value = decisions.value.toMutableMap().apply { ids.forEach { remove(it) } }
+                                lastCleared = ids
+                                clearNote = "cleared ${ids.size} keeps"
+                            }
+                            .onFailure { clearNote = "clearing keeps failed: ${it.message}" }
+                    }
+                }) { Text("CLEAR", color = Reject) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("CANCEL", color = Dim) }
+            },
         )
     }
 }
@@ -892,6 +952,8 @@ private fun ImportDialog(
     initialAlbum: String, immichConfigured: Boolean,
     pendingShots: Int, alreadyImported: Int, status: JSONObject?,
     onStart: (String, Boolean) -> Unit, onCancel: () -> Unit,
+    keeps: Int, canUndoClear: Boolean, clearNote: String,
+    onClearKeeps: () -> Unit, onUndoClear: () -> Unit,
 ) {
     var album by remember { mutableStateOf(initialAlbum) }
     var reimport by remember { mutableStateOf(false) }
@@ -1011,7 +1073,20 @@ private fun ImportDialog(
                     Text(it, color = Reject, style = MaterialTheme.typography.bodySmall)
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (clearNote.isNotEmpty()) {
+                Text(clearNote, color = Dim, style = MaterialTheme.typography.bodySmall)
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                // Clearing every keep sits beside the import it usually follows;
+                // its undo replaces it for as long as this dialog stays open.
+                if (canUndoClear) {
+                    TextButton(onClick = onUndoClear) { Text("UNDO CLEAR", color = Amber) }
+                } else {
+                    TextButton(onClick = onClearKeeps, enabled = keeps > 0) {
+                        Text("CLEAR KEEPS", color = if (keeps > 0) Reject else Muted)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
                 TextButton(onClick = onCancel) { Text(if (running) "HIDE" else "CLOSE", color = Dim) }
                 Button(onClick = { onStart(album, reimport) }, enabled = !running) { Text("START") }
             }

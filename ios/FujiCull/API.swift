@@ -135,6 +135,23 @@ final class API {
     func decide(_ id: String, _ decision: String) async {
         await post("api/decision", ["id": id, "decision": decision.isEmpty ? "clear" : decision])
     }
+
+    /// What /api/clearkeeps and /api/decisions answer with.
+    struct BulkDecisionResult: Decodable {
+        let cleared: [String]?
+        let counts: [String: Int]
+    }
+
+    /// Clears every keep on the card. The result names the shots cleared, for an
+    /// undo; nil means the engine did not do it, so the caller must not say so.
+    func clearKeeps() async -> BulkDecisionResult? {
+        await postDecoding("api/clearkeeps", [:])
+    }
+
+    /// One decision for many shots at once — how a clear of all keeps is undone.
+    func setDecisions(_ ids: [String], _ decision: String) async -> BulkDecisionResult? {
+        await postDecoding("api/decisions", ["ids": ids, "decision": decision.isEmpty ? "clear" : decision])
+    }
     func startImport(dest: String, album: String, reimport: Bool = false) async {
         await post("api/import", ["dest": dest, "album": album, "reimport": reimport])
     }
@@ -180,12 +197,23 @@ final class API {
         let (data, _) = try await URLSession.shared.data(for: req)
         return try JSONDecoder().decode(T.self, from: data)
     }
-    private func post(_ path: String, _ body: [String: Any]) async {
+    private func postRequest(_ path: String, _ body: [String: Any]) -> URLRequest {
         var req = URLRequest(url: base.appendingPathComponent(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: req)
+        return req
+    }
+    private func post(_ path: String, _ body: [String: Any]) async {
+        _ = try? await URLSession.shared.data(for: postRequest(path, body))
+    }
+    /// A POST whose answer matters: nil on a transport failure, a non-2xx
+    /// status, or a body that does not decode — all of which post() swallows.
+    private func postDecoding<T: Decodable>(_ path: String, _ body: [String: Any]) async -> T? {
+        guard let (data, resp) = try? await URLSession.shared.data(for: postRequest(path, body)),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 }

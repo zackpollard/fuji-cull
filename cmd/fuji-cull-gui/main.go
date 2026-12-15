@@ -4,7 +4,8 @@
 // textures the app owns outright.
 //
 // Keys mirror the web UI: arrows navigate, K keep, X reject, C clear,
-// U undo, G next undecided, Z 1:1 zoom, wheel zoom, drag pan, Q/Esc quit.
+// Shift+C twice clear all keeps, U undo, G next undecided, Z 1:1 zoom, wheel
+// zoom, drag pan, Q/Esc quit.
 package main
 
 import (
@@ -430,10 +431,13 @@ type ui struct {
 	shots     []*photo.Shot
 	decisions map[string]string
 	cursor    int
-	undo      []struct {
-		idx  int
-		prev string
-	}
+	undo      []undoEntry
+
+	// "clear all keeps" (Shift+C twice, see clearkeeps.go)
+	clearArmedAt  time.Time // when the first press armed it; zero = disarmed
+	clearArmedMsg string    // what the armed confirmation says would go
+	noteMsg         string // transient one-line note
+	noteUntil       int
 
 	full      *texCache       // full-res textures
 	peaks     *texCache       // focus-peaking overlays (built from the same frames)
@@ -921,6 +925,9 @@ func (u *ui) frame() bool {
 			w, h := u.outSize()
 			u.text(u.font, "catalog cache dropped — restart to re-index the card", colAmber, w/2, h/2, true)
 		}
+		if u.mode == modeViewer || u.mode == modeGrid {
+			u.drawNotes()
+		}
 	}
 
 	u.ren.Present()
@@ -1269,7 +1276,7 @@ func (u *ui) drawStrip() {
 			u.ren.DrawRect(&out)
 		}
 	}
-	u.text(u.fontSm, "A/D ←→ nav   W/K keep   S/X reject   E/C clear   U undo   G next   T grid   I import   F peaking   L video   Z 1:1   Space pause   ,/. seek   ⌘, settings   Ctrl+Q quit", colDim, w/2, h-sc(16), true)
+	u.text(u.fontSm, "A/D ←→ nav   W/K keep   S/X reject   E/C clear   ⇧C clear all keeps   U undo   G next   T grid   I import   F peaking   L video   Z 1:1   Space pause   ,/. seek   ⌘, settings   Ctrl+Q quit", colDim, w/2, h-sc(16), true)
 }
 
 func coverSrc(tw, th, dw, dh int32) sdl.Rect {
@@ -1464,6 +1471,9 @@ func (u *ui) handleEvent(ev sdl.Event) bool {
 		}
 		if u.mode == modeSettings {
 			u.settingsKey(e)
+			return true
+		}
+		if u.clearKeepsKey(e) {
 			return true
 		}
 		if u.mode == modeGrid {
@@ -1734,10 +1744,7 @@ func (u *ui) stripClick(mx int32) int {
 
 func (u *ui) decide(d string) {
 	s := u.shots[u.cursor]
-	u.undo = append(u.undo, struct {
-		idx  int
-		prev string
-	}{u.cursor, u.decisions[s.ID]})
+	u.undo = append(u.undo, undoEntry{idx: u.cursor, prev: u.decisions[s.ID]})
 	if d == "" {
 		delete(u.decisions, s.ID)
 	} else {
@@ -1755,6 +1762,10 @@ func (u *ui) undoLast() {
 	}
 	last := u.undo[len(u.undo)-1]
 	u.undo = u.undo[:len(u.undo)-1]
+	if last.batch != nil {
+		u.undoClear(last.batch)
+		return
+	}
 	id := u.shots[last.idx].ID
 	if last.prev == "" {
 		delete(u.decisions, id)
