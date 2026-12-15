@@ -429,6 +429,20 @@ func (s *sim) serveParts(in *bufio.Scanner) {
 		if f[0] == "Q" {
 			return
 		}
+		// N <handle>: what the camera calls that object (mtppart.NameOf).
+		// It must be answered: the engine blocks on the reply with no
+		// timeout, so ignoring it hangs file promotion forever.
+		if f[0] == "N" && len(f) >= 2 {
+			p, ok := s.paths[f[1]]
+			if !ok {
+				fmt.Fprintf(s.out, "\x01ERR no such object\n")
+			} else {
+				name := filepath.Base(p)
+				fmt.Fprintf(s.out, "\x01OK %d\n%s", len(name), name)
+			}
+			s.out.Flush()
+			continue
+		}
 		if f[0] != "R" || len(f) < 4 {
 			continue
 		}
