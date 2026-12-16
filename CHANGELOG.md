@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.11.0](https://github.com/zackpollard/fuji-cull/compare/v1.10.0...v1.11.0) (2026-12-16)
+
+
+### Features
+
+* clear all keeps in one step, with undo, in every UI ([bbc3fc8](https://github.com/zackpollard/fuji-cull/commit/bbc3fc87f49a04ef4115f08d380d8ae7c7555f33))
+
+
+### Bug Fixes
+
+* **import:** let go of the camera before pulling a file whole ([60cc1a8](https://github.com/zackpollard/fuji-cull/commit/60cc1a8e9fc562369342c922b1c2be02c151e500))
+
 ## [1.10.0](https://github.com/zackpollard/fuji-cull/compare/v1.9.0...v1.10.0) (2026-08-27)
 
 
