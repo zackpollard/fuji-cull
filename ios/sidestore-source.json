@@ -13,6 +13,14 @@
       "tintColor": "#FFB32E",
       "versions": [
         {
+          "version": "1.11.0",
+          "date": "2026-12-16",
+          "localizedDescription": "See https://github.com/zackpollard/fuji-cull/releases/tag/v1.11.0",
+          "downloadURL": "https://github.com/zackpollard/fuji-cull/releases/download/v1.11.0/FujiCull.ipa",
+          "size": 16762625,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "1.10.0",
           "date": "2026-08-27",
           "localizedDescription": "See https://github.com/zackpollard/fuji-cull/releases/tag/v1.10.0",
