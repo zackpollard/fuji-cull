@@ -25,7 +25,11 @@ for i in 1 2 3; do
 done
 
 # Xcode <16 can't read xcodegen's default project format (objectVersion 77).
-XCODE_MAJOR=$(xcodebuild -version 2>/dev/null | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')
+# sed takes line 1 itself rather than `head -1`: head closes the pipe after one
+# line, and xcodebuild's next write then hits EPIPE. Where SIGPIPE is ignored —
+# GitHub's runners — Foundation turns that failed write into abort() (exit 134),
+# which pipefail makes fatal: v1.11.0's IPA failed here twice.
+XCODE_MAJOR=$(xcodebuild -version 2>/dev/null | sed -nE '1s/Xcode ([0-9]+).*/\1/p')
 if [ "${XCODE_MAJOR:-0}" -lt 16 ]; then
   sed -i '' -e 's/objectVersion = 77;/objectVersion = 56;/' \
             -e '/preferredProjectObjectVersion = 77;/d' FujiCull.xcodeproj/project.pbxproj
