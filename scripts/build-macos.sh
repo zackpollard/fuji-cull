@@ -19,6 +19,10 @@ mkdir -p "$MACOS" "$RES/bin" "$LIBS"
 export CGO_CFLAGS="-I$BREW/include"
 export CGO_LDFLAGS="-L$BREW/lib"
 export PKG_CONFIG_PATH="$BREW/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+# mpv.pc requires libarchive, which Homebrew keeps keg-only (macOS ships its
+# own), so its .pc is not under $BREW/lib/pkgconfig. Some mpv bottles name it by
+# absolute path and some by package name; the latter fails without this.
+export PKG_CONFIG_PATH="$BREW/opt/libarchive/lib/pkgconfig:$PKG_CONFIG_PATH"
 
 echo "== go binaries"
 go build -trimpath -ldflags "-s -w" -o "$MACOS/fuji-cull-gui" "$ROOT/cmd/fuji-cull-gui"
