@@ -36,7 +36,9 @@ for i in 1 2 3; do
   sleep 3
 done
 # Xcode <16 cannot read xcodegen's default objectVersion 77.
-XCODE_MAJOR=$(xcodebuild -version 2>/dev/null | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')
+# sed takes line 1 itself: `head -1` closes the pipe early, and where SIGPIPE
+# is ignored xcodebuild aborts on the failed write (see make-ipa.sh).
+XCODE_MAJOR=$(xcodebuild -version 2>/dev/null | sed -nE '1s/Xcode ([0-9]+).*/\1/p')
 if [ "${XCODE_MAJOR:-0}" -lt 16 ]; then
   sed -i '' -e 's/objectVersion = 77;/objectVersion = 56;/' \
             -e '/preferredProjectObjectVersion = 77;/d' FujiCull.xcodeproj/project.pbxproj
