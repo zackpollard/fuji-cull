@@ -43,3 +43,14 @@ func Benchmark2K(b *testing.B) {
 		DecodeScaled(d, 1920, 1080)
 	}
 }
+
+func BenchmarkGrayFile(b *testing.B) {
+	m, _ := filepath.Glob(os.ExpandEnv("$HOME/.cache/fuji-cull/default/*.jpg"))
+	if len(m) == 0 {
+		b.Skip("no cached jpeg")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		DecodeGrayFile(m[0])
+	}
+}

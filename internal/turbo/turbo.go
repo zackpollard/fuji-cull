@@ -12,6 +12,7 @@ import "C"
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"unsafe"
 
@@ -121,6 +122,37 @@ func scaledSize(w, hgt, boxW, boxH int) (int, int) {
 		}
 	}
 	return bw, bh
+}
+
+// DecodeGrayFile decodes just the luma of a JPEG at its own size, with the
+// accurate IDCT and no EXIF orientation applied — the same pixels Go's
+// image/jpeg yields for the Y channel, for measurements that only read
+// brightness (the sharpness score). Skipping colour conversion and chroma
+// upsampling makes it the cheapest full-size decode there is.
+func DecodeGrayFile(path string) (*image.Gray, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty jpeg data")
+	}
+	h := C.tjInitDecompress()
+	if h == nil {
+		return nil, fmt.Errorf("tjInitDecompress failed")
+	}
+	defer C.tjDestroy(h)
+	var w, hgt, subsamp, colorspace C.int
+	src := (*C.uchar)(unsafe.Pointer(&data[0]))
+	if C.tjDecompressHeader3(h, src, C.ulong(len(data)), &w, &hgt, &subsamp, &colorspace) != 0 {
+		return nil, fmt.Errorf("tjDecompressHeader3: %s", C.GoString(C.tjGetErrorStr2(h)))
+	}
+	img := image.NewGray(image.Rect(0, 0, int(w), int(hgt)))
+	dst := (*C.uchar)(unsafe.Pointer(&img.Pix[0]))
+	if C.tjDecompress2(h, src, C.ulong(len(data)), dst, w, C.int(img.Stride), hgt, C.TJPF_GRAY, 0) != 0 {
+		return nil, fmt.Errorf("tjDecompress2: %s", C.GoString(C.tjGetErrorStr2(h)))
+	}
+	return img, nil
 }
 
 // DecodeFile decodes a JPEG file from disk at its own size.

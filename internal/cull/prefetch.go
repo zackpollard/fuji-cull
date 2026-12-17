@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"os/exec"
@@ -97,6 +98,10 @@ type Prefetcher struct {
 	takenDirty  bool
 	healTried   map[string]bool // camera-impossible shots already head-healed (or attempted)
 	imageTurn   bool            // last non-demand cycle was a window fill; heads go next
+
+	// sharpAsked is when anything last read the scores (unix ns). The sweep
+	// only decodes while something does — see sharpWanted.
+	sharpAsked atomic.Int64
 
 	// Shared persistent partial-read session: heads, orientation sweeps,
 	// posters and probes all ride one serve-parts process, paying session

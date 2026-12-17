@@ -142,6 +142,7 @@ func (p *Prefetcher) loadTaken() {
 // with frames captured within burstGap of it, and a burst of one is not
 // marked at all (there'd be nothing to have beaten).
 func (p *Prefetcher) BurstBest() []string {
+	p.sharpAsked.Store(time.Now().UnixNano())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []string
@@ -181,6 +182,23 @@ func (p *Prefetcher) BurstBest() []string {
 	return out
 }
 
+// inBurstLocked reports whether shot i has a neighbour BurstBest would run it
+// together with: an adjacent photo taken no more than burstGap apart, in order.
+// Scores are only ever read to pick a burst's sharpest frame, so a lone frame's
+// score — a full decode to obtain — is never used. One whose time, or a
+// neighbour's, is not known yet waits: the head sweep supplies them early.
+func (p *Prefetcher) inBurstLocked(i int) bool {
+	shots := p.cat.Shots
+	together := func(a, b int) bool { // a then b, adjacent
+		if a < 0 || b >= len(shots) || shots[a].Kind != "photo" || shots[b].Kind != "photo" {
+			return false
+		}
+		ta, tb := p.taken[shots[a].ID], p.taken[shots[b].ID]
+		return ta != 0 && tb != 0 && tb >= ta && tb-ta <= burstGap
+	}
+	return together(i-1, i) || together(i, i+1)
+}
+
 // SharpnessOf returns a shot's score, or 0 when it hasn't been measured.
 func (p *Prefetcher) SharpnessOf(id string) float64 {
 	p.mu.Lock()
@@ -191,6 +209,7 @@ func (p *Prefetcher) SharpnessOf(id string) float64 {
 // Sharpness returns every known score. Only scored shots appear, so the map
 // grows as the sweep progresses and clients can merge it incrementally.
 func (p *Prefetcher) Sharpness() map[string]float64 {
+	p.sharpAsked.Store(time.Now().UnixNano())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make(map[string]float64, len(p.sharp))
@@ -284,35 +303,78 @@ func grayAtWorkScale(src image.Image) *image.Gray {
 	return dst
 }
 
+// sharpIdleAfter is how long the sweep keeps scoring after the scores were
+// last read. Every client that shows the burst marker reads them far more
+// often than this (desktop each refresh, iOS every few polls).
+const sharpIdleAfter = 2 * time.Minute
+
+// sharpWanted reports whether anything is reading the scores. A full-frame
+// decode per buffered burst frame is the sweep's whole cost — about half a
+// second of CPU each on the pure-Go decoder the phones use — and an engine
+// whose clients never ask (the Android app and the web UI don't show the
+// marker) would pay it for nothing. A client that starts asking gets the
+// sweep back on its next tick; scores already taken are kept on disk.
+func (p *Prefetcher) sharpWanted(now time.Time) bool {
+	return now.UnixNano()-p.sharpAsked.Load() < int64(sharpIdleAfter)
+}
+
 // sharpSweep scores buffered frames that have none yet, nearest the cursor
 // first. It only ever reads files already on disk — no camera traffic — and
 // yields between shots so a full-frame decode never competes with navigation.
 func (p *Prefetcher) sharpSweep() {
 	tick := time.NewTicker(700 * time.Millisecond)
 	defer tick.Stop()
-	for range tick.C {
+	for now := range tick.C {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return
+		}
+		if !p.sharpWanted(now) {
+			p.mu.Unlock()
+			continue
 		}
 		s := p.pickSharpTargetLocked()
 		p.mu.Unlock()
 		if s == nil {
 			continue
 		}
-		f, err := os.Open(p.displayPath(s))
-		if err != nil {
-			continue
-		}
-		img, _, err := image.Decode(f)
-		f.Close()
+		img, err := decodeForSharpness(p.displayPath(s))
 		if err != nil {
 			continue
 		}
 		p.noteSharp(s.ID, sharpnessOf(img))
 	}
 }
+
+// SharpDecoder, when set, decodes a buffered frame for the sharpness sweep in
+// place of Go's image/jpeg — the sweep's whole cost, ~0.45 s of CPU per 26 MP
+// frame, paid for every frame buffered while culling. A host that links a
+// faster decoder installs it before Start (the desktop app: libjpeg-turbo,
+// luma only, ~0.09 s); the mobile engines keep the pure-Go one. It must yield
+// the pixels image/jpeg would — the score reads luma alone, and scores from
+// either have to stay comparable with the ones already stored.
+var SharpDecoder func(path string) (image.Image, error)
+
+func decodeForSharpness(path string) (image.Image, error) {
+	if SharpDecoder != nil {
+		if img, err := SharpDecoder(path); err == nil {
+			return img, nil
+		}
+		// not a JPEG it can read: image/jpeg below says the same or better
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	return img, err
+}
+
+// SharpnessScore is the focus measure the sweep stores, for checking that a
+// SharpDecoder agrees with the default one.
+func SharpnessScore(img image.Image) float64 { return sharpnessOf(img) }
 
 // sharpScanSpan bounds how far from the cursor the sweep looks. Only buffered
 // frames qualify and buffering is a window around the cursor, so scanning the
@@ -338,6 +400,9 @@ func (p *Prefetcher) pickSharpTargetLocked() *photo.Shot {
 			}
 			if st, ok := p.state[s.ID]; !ok || st.Status != "ready" {
 				continue // only frames already on disk
+			}
+			if !p.inBurstLocked(i) {
+				continue // a score nothing will ever compare
 			}
 			return s
 		}
