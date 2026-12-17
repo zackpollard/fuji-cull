@@ -54,7 +54,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -77,6 +79,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
@@ -168,42 +173,48 @@ fun CullApp(
             var logTail by remember { mutableStateOf("") }
             var showSettings by remember { mutableStateOf(false) }
 
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(engine, remote) {
-                while (true) {
-                    try {
-                        if (remote) {
-                            // thin client of a camera host on the LAN
-                            val h = Api(remoteUrl, settings.remoteKey).health()
-                            if (h == null) {
-                                ready = false
-                                status = "reconnecting to $remoteUrl…"
-                            } else {
-                                ready = h.optBoolean("ready")
-                                status = if (ready) "connected · $remoteUrl" else "host: indexing the card…"
-                            }
-                        } else {
-                            val err = service?.startError
-                            val e = service?.engine
-                            if (err != null) {
-                                status = "engine failed: " + err
-                            } else if (e != null) {
-                                // gomobile calls off the main thread
-                                val snap = withContext(Dispatchers.Default) {
-                                    val r = e.ready()
-                                    Triple(r, if (r) "ready" else e.discoveryStatus(), e.recentLog())
+                // only while the activity is started: a remote host's health
+                // check otherwise ran every 1.5s for as long as the process
+                // lived, screen off included. Back in front it checks at once.
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        try {
+                            if (remote) {
+                                // thin client of a camera host on the LAN
+                                val h = Api(remoteUrl, settings.remoteKey).health()
+                                if (h == null) {
+                                    ready = false
+                                    status = "reconnecting to $remoteUrl…"
+                                } else {
+                                    ready = h.optBoolean("ready")
+                                    status = if (ready) "connected · $remoteUrl" else "host: indexing the card…"
                                 }
-                                ready = snap.first
-                                status = snap.second
-                                logTail = snap.third
+                            } else {
+                                val err = service?.startError
+                                val e = service?.engine
+                                if (err != null) {
+                                    status = "engine failed: " + err
+                                } else if (e != null) {
+                                    // gomobile calls off the main thread
+                                    val snap = withContext(Dispatchers.Default) {
+                                        val r = e.ready()
+                                        Triple(r, if (r) "ready" else e.discoveryStatus(), e.recentLog())
+                                    }
+                                    ready = snap.first
+                                    status = snap.second
+                                    logTail = snap.third
+                                }
                             }
+                        } catch (t: Throwable) {
+                            status = "engine: ${t.message}"
                         }
-                    } catch (t: Throwable) {
-                        status = "engine: ${t.message}"
+                        // keep polling remotely to notice reconnects; stop once a
+                        // local engine is ready
+                        if (ready && !remote) break
+                        delay(if (remote) 1500 else 700)
                     }
-                    // keep polling remotely to notice reconnects; stop once a
-                    // local engine is ready
-                    if (ready && !remote) break
-                    delay(if (remote) 1500 else 700)
                 }
             }
 
@@ -500,13 +511,24 @@ private fun CullScreen(
     var clearNote by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val poll = remember(api) { PollReporter(api, scope) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     LaunchedEffect(Unit) {
+        // The status poll carries the decisions map only when it changed since
+        // the revision handed back. `adopted` is the map that revision
+        // describes: every local edit installs a new map, so when the state no
+        // longer holds that very instance something was edited here — and a
+        // save that failed would leave it differing for good — so the poll
+        // asks for the whole map again.
+        var decisionsRev = ""
+        var adopted: Map<String, String>? = null
         while (shots.isEmpty()) {
             try {
-                val (s, d) = api.state()
-                shots = s
-                decisions.value = d
+                val st = api.state()
+                shots = st.shots
+                decisions.value = st.decisions
+                decisionsRev = st.decisionsRev
+                adopted = decisions.value
                 poll.ok()
             } catch (t: Throwable) {
                 poll.failed("state", t)
@@ -514,53 +536,66 @@ private fun CullScreen(
             if (shots.isEmpty()) delay(1000)
         }
         var lastHave = -1
-        while (true) {
-            // one failed poll (process freeze while backgrounded, engine
-            // restart) must not kill this loop — a dead loop is exactly
-            // "thumbnails never load again until app restart"
-            try {
-                val (t, o, im) = api.thumbStates()
-                thumbStates = t; orient = o; immich = im
-                val st = api.status()
-                sick = st.optBoolean("bulkSick") || st.optBoolean("partSick")
-                enginePosters = st.optBoolean("posters")
-                st.optJSONObject("pending")?.let { p ->
-                    pendingShots = p.optInt("shots")
-                    alreadyImported = p.optInt("imported")
-                }
-                // cross-device sync: adopt the engine's merged decision map so
-                // decisions made on other devices appear here (was loaded once).
-                st.optJSONObject("decisions")?.let { d ->
-                    val m = mutableMapOf<String, String>()
-                    for (k in d.keys()) m[k] = d.getString(k)
-                    decisions.value = m
-                }
-                val imp = st.getJSONObject("import")
-                impStatus = imp
-                if (imp.optBoolean("running")) {
-                    // Camera and upload advance at the same time, so the chip
-                    // names both rather than showing one and labelling it wrong.
-                    val cam = imp.optJSONObject("camera")
-                    val up = imp.optJSONObject("upload")
-                    val parts = mutableListOf<String>()
-                    if (cam != null) parts += "cam ${cam.optInt("files")}/${cam.optInt("filesTotal")}"
-                    if (up != null && up.optString("state") != "n/a") {
-                        parts += "immich ${up.optInt("files")}/${up.optInt("filesTotal")}"
+        // Only while the activity is started. The engine service keeps the
+        // process alive in the background, and this loop used to keep fetching
+        // and parsing every state on the card with nothing on screen. Back in
+        // front it polls at once.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                // one failed poll (process freeze while backgrounded, engine
+                // restart) must not kill this loop — a dead loop is exactly
+                // "thumbnails never load again until app restart"
+                try {
+                    val (t, o, im) = api.thumbStates()
+                    thumbStates = t; orient = o; immich = im
+                    val before = decisions.value
+                    val st = api.status(if (before === adopted) decisionsRev else "")
+                    sick = st.optBoolean("bulkSick") || st.optBoolean("partSick")
+                    enginePosters = st.optBoolean("posters")
+                    st.optJSONObject("pending")?.let { p ->
+                        pendingShots = p.optInt("shots")
+                        alreadyImported = p.optInt("imported")
                     }
-                    importing = if (parts.isEmpty()) "importing…" else parts.joinToString(" · ")
-                } else if (importing.isNotEmpty() && importing != "import done") {
-                    importing = imp.optString("error").ifEmpty { "import done" }
+                    // cross-device sync: adopt the engine's merged decision map so
+                    // decisions made on other devices appear here (was loaded once).
+                    // An edit made while this poll was out is newer than its
+                    // answer; the next poll asks for the whole map and has it.
+                    if (decisions.value === before) {
+                        st.optJSONObject("decisions")?.let { d ->
+                            val m = mutableMapOf<String, String>()
+                            for (k in d.keys()) m[k] = d.getString(k)
+                            decisions.value = m
+                        }
+                        decisionsRev = st.optString("decisionsRev")
+                        adopted = decisions.value
+                    }
+                    val imp = st.getJSONObject("import")
+                    impStatus = imp
+                    if (imp.optBoolean("running")) {
+                        // Camera and upload advance at the same time, so the chip
+                        // names both rather than showing one and labelling it wrong.
+                        val cam = imp.optJSONObject("camera")
+                        val up = imp.optJSONObject("upload")
+                        val parts = mutableListOf<String>()
+                        if (cam != null) parts += "cam ${cam.optInt("files")}/${cam.optInt("filesTotal")}"
+                        if (up != null && up.optString("state") != "n/a") {
+                            parts += "immich ${up.optInt("files")}/${up.optInt("filesTotal")}"
+                        }
+                        importing = if (parts.isEmpty()) "importing…" else parts.joinToString(" · ")
+                    } else if (importing.isNotEmpty() && importing != "import done") {
+                        importing = imp.optString("error").ifEmpty { "import done" }
+                    }
+                    poll.ok()
+                } catch (t: Throwable) {
+                    poll.failed("status", t)
                 }
-                poll.ok()
-            } catch (t: Throwable) {
-                poll.failed("status", t)
+                // poll fast while thumbnails are still landing (a scrub's new tiles
+                // then show up promptly), and back off once the count stops moving
+                val have = thumbStates.count { it == '1' }
+                val populating = have != lastHave
+                lastHave = have
+                delay(if (populating) 600 else 2000)
             }
-            // poll fast while thumbnails are still landing (a scrub's new tiles
-            // then show up promptly), and back off once the count stops moving
-            val have = thumbStates.count { it == '1' }
-            val populating = have != lastHave
-            lastHave = have
-            delay(if (populating) 600 else 2000)
         }
     }
 
@@ -1214,17 +1249,33 @@ private fun Viewer(
         }
     }
     val decodeCtx = LocalContext.current
+    // decode-ahead requests by shot id. A frame that leaves the window is
+    // cancelled; one still in it keeps its request. Each page change used to
+    // enqueue the whole window afresh and drop the handles, so a fast swipe
+    // stacked duplicate fetches and 26 MP decodes of the same frames — each
+    // also holding one of the engine's per-host connections while it waited.
+    val decodeAhead = remember { HashMap<String, coil.request.Disposable>() }
+    DisposableEffect(Unit) {
+        onDispose { decodeAhead.values.forEach { it.dispose() }; decodeAhead.clear() }
+    }
     LaunchedEffect(pager.currentPage) {
         // decode-ahead: the frames are already downloaded, so keep a
         // forward-biased window DECODED in the memory cache — a fast swipe then
-        // lands on a ready bitmap instead of a 26MP decode. (Coil dedupes, so
-        // re-enqueuing the overlapping window every page is cheap.)
+        // lands on a ready bitmap instead of a 26MP decode.
         val loader = coil.Coil.imageLoader(decodeCtx)
         val page = pager.currentPage
-        val window = ((page + 1)..(page + 8)) + ((page - 2) until page)
-        for (i in window) {
-            if (i < 0 || i > shots.lastIndex || shots[i].kind == "video") continue
-            loader.enqueue(displayRequest(decodeCtx, api, shots[i].id))
+        val window = (((page + 1)..(page + 8)) + ((page - 2) until page))
+            .filter { it in shots.indices && shots[it].kind != "video" }
+            .map { shots[it].id }
+        val keep = window.toSet()
+        decodeAhead.keys.retainAll { id ->
+            (id in keep).also { if (!it) decodeAhead[id]?.dispose() }
+        }
+        for (id in window) {
+            // finished (or failed) requests count as disposed: enqueueing a
+            // finished one again is a memory-cache hit
+            if (decodeAhead[id]?.isDisposed == false) continue
+            decodeAhead[id] = loader.enqueue(displayRequest(decodeCtx, api, id))
         }
     }
 
@@ -1248,7 +1299,7 @@ private fun Viewer(
             if (shot.kind == "video") {
                 VideoPlayer(api, shot, active = page == pager.currentPage)
             } else {
-                ZoomableImage(api, shot, viewerZoom, viewerPan)
+                ZoomableImage(api, shot, viewerZoom, viewerPan, active = page == pager.settledPage)
             }
         }
 
@@ -1330,6 +1381,10 @@ private fun ZoomableImage(
     api: Api, shot: Shot,
     zoomState: androidx.compose.runtime.MutableFloatState,
     panState: androidx.compose.runtime.MutableState<Offset>,
+    // the page the pager has settled on. Zoom is shared by every composed
+    // page (up to five), and each used to load its own full-resolution
+    // overlay once zoomed — ~100 MB a frame — where only this one is seen.
+    active: Boolean,
 ) {
     var retry by remember(shot.id) { mutableIntStateOf(0) }
     // shared across pages: advancing keeps the zoom + crop ("same detail,
@@ -1338,6 +1393,9 @@ private fun ZoomableImage(
     var offset by panState
     var box by remember { mutableStateOf(IntSize.Zero) }
     val scope = rememberCoroutineScope()
+    // read through derivedStateOf: the page then recomposes when zoom crosses
+    // the threshold, not on every touch event of a pinch
+    val zoomedIn by remember { derivedStateOf { zoomState.floatValue > 1.3f } }
 
     fun clamp() {
         val maxX = box.width * (scale - 1f) / 2f
@@ -1407,8 +1465,13 @@ private fun ZoomableImage(
             SubcomposeAsyncImage(
                 model = displayRequest(LocalContext.current, api, shot.id, retry),
                 loading = {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Amber)
+                    // only on the page being looked at: an indeterminate
+                    // spinner draws every frame, and neighbours loading
+                    // off screen kept the display busy for nothing
+                    if (active) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = Amber)
+                        }
                     }
                 },
                 error = {
@@ -1426,12 +1489,17 @@ private fun ZoomableImage(
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
             )
-            if (scale > 1.3f) {
-                // full-res overlay: invisible until decoded, then pixel-sharp
+            if (active && zoomedIn) {
+                // full-res overlay: invisible until decoded, then pixel-sharp.
+                // Its own memory-cache key: under the shared URL key the
+                // oversized bitmap displaced the 1536 px one, which then had
+                // to be decoded again.
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
                         .data(api.imageUrl(shot.id))
+                        .memoryCacheKey(api.imageUrl(shot.id) + "#full")
                         .size(coil.size.Size.ORIGINAL)
+                        .diskCachePolicy(frameDiskCache(api))
                         .build(),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
@@ -1649,7 +1717,18 @@ private fun displayRequest(
     ImageRequest.Builder(ctx)
         .data(api.imageUrl(id) + if (retry > 0) "&r=$retry" else "")
         .size(displaySize)
+        .diskCachePolicy(frameDiskCache(api))
         .build()
+
+/**
+ * Whether full frames go through Coil's disk cache. Not from an engine on this
+ * device: it already holds them on local storage, and at ~16 MB a frame
+ * thirty-odd viewed frames flushed the whole thumbnail cache the disk cache
+ * exists for. A remote host's frames still cache — there the network is the
+ * cost.
+ */
+private fun frameDiskCache(api: Api): coil.request.CachePolicy =
+    if (api.isLocal) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED
 
 private suspend fun setDecision(
     api: Api,

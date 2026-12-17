@@ -11,6 +11,14 @@ import java.net.URLEncoder
 /** One catalog entry, as served by /api/state. */
 data class Shot(val id: String, val folder: String, val base: String, val kind: String, val date: String = "")
 
+/** /api/state: the catalog and its decisions, as of [decisionsRev]. */
+class CatalogState(
+    val shots: List<Shot>,
+    val decisions: MutableMap<String, String>,
+    /** Hand back to [Api.status] so it only re-sends decisions that changed. */
+    val decisionsRev: String,
+)
+
 /**
  * Thin client for the engine's HTTP API. Local (loopback) or remote (a camera
  * host on the LAN). For a remote host `key` authenticates: JSON calls send it as
@@ -21,6 +29,13 @@ data class Shot(val id: String, val folder: String, val base: String, val kind: 
 class Api(private val base: String, private val key: String = "") {
     /** Loopback convenience for the embedded engine. */
     constructor(port: Long) : this("http://127.0.0.1:$port")
+
+    /**
+     * The engine is on this device: its buffer already holds every frame on
+     * local storage, so nothing it serves is worth a second copy in a disk
+     * cache here.
+     */
+    val isLocal: Boolean = Regex("^https?://(127\\.0\\.0\\.1|localhost)(:|/|$)").containsMatchIn(base)
 
     private fun keyed(url: String): String =
         if (key.isEmpty()) url
@@ -49,7 +64,7 @@ class Api(private val base: String, private val key: String = "") {
         runCatching { JSONObject(get("/api/health")) }.getOrNull()
     }
 
-    suspend fun state(): Pair<List<Shot>, MutableMap<String, String>> = withContext(Dispatchers.IO) {
+    suspend fun state(): CatalogState = withContext(Dispatchers.IO) {
         val o = JSONObject(get("/api/state"))
         val shots = mutableListOf<Shot>()
         val arr = o.getJSONArray("shots")
@@ -65,7 +80,7 @@ class Api(private val base: String, private val key: String = "") {
         val decisions = mutableMapOf<String, String>()
         val d = o.getJSONObject("decisions")
         for (k in d.keys()) decisions[k] = d.getString(k)
-        shots to decisions
+        CatalogState(shots, decisions, o.optString("decisionsRev"))
     }
 
     suspend fun thumbStates(): Triple<String, String, String> = withContext(Dispatchers.IO) {
@@ -96,8 +111,15 @@ class Api(private val base: String, private val key: String = "") {
             .put("reimport", reimport))
     }
 
-    suspend fun status(): JSONObject = withContext(Dispatchers.IO) {
-        JSONObject(get("/api/status"))
+    /**
+     * Pass the last decisionsRev seen and an unchanged decisions map is left
+     * out of the answer — it is most of the payload on a big card.
+     */
+    suspend fun status(decisionsRev: String = ""): JSONObject = withContext(Dispatchers.IO) {
+        JSONObject(get(
+            if (decisionsRev.isEmpty()) "/api/status"
+            else "/api/status?decisionsRev=" + URLEncoder.encode(decisionsRev, "UTF-8"),
+        ))
     }
 
     /** Sweep origin for thumbnail work — call as the grid viewport moves. */
