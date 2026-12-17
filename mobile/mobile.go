@@ -160,6 +160,10 @@ func (e *Engine) RecentLog() string { return engineLog.tail(10) }
 // FullLog returns the whole in-memory log for the diagnostics screen.
 func (e *Engine) FullLog() string { return engineLog.tail(3000) }
 
+// LogTail returns the last n log lines — for a screen that polls a few lines,
+// without joining the whole log on every poll to keep its end.
+func (e *Engine) LogTail(n int) string { return engineLog.tail(n) }
+
 // LogEvent records an app-side event (USB attach, service lifecycle, poster
 // jobs) into the same stream as the engine log, so the diagnostics screen
 // tells one coherent story.

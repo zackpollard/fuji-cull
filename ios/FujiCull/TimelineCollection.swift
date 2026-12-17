@@ -197,9 +197,17 @@ struct TimelineCollection: UIViewRepresentable {
         /// Called on any model change: applies the section snapshot when the
         /// grouping (re)builds, otherwise reconfigures exactly the cells whose
         /// state changed since last time.
+        ///
+        /// Runs on the main thread for every publish of the model: changed ids
+        /// map to cells through idToIndex rather than a scan of the catalog.
         func modelDidChange() {
             guard dataSource != nil else { return }
             if model.groups.count != groupsApplied { applySnapshot() }
+            // Under the viewer nothing here is visible, and the viewer is
+            // where decisions and the cursor change fastest. Every last* copy
+            // still holds what the grid last showed, so dismissing it diffs
+            // everything that happened meanwhile in one pass.
+            if model.showViewer { return }
 
             var changed = Set<Int>()
             diffChars(model.states, &lastStates, into: &changed)
@@ -212,24 +220,31 @@ struct TimelineCollection: UIViewRepresentable {
                 lastCursor = model.cursor
             }
             if model.decisions != lastDecisions {
-                let ids = Set(model.decisions.keys).union(lastDecisions.keys)
-                    .filter { model.decisions[$0] != lastDecisions[$0] }
-                for (i, s) in model.shots.enumerated() where ids.contains(s.id) { changed.insert(i) }
+                diffKeys(model.decisions, lastDecisions, into: &changed)
                 lastDecisions = model.decisions
             }
             if model.fetchStates != lastFetch {
-                let ids = Set(model.fetchStates.keys).union(lastFetch.keys)
-                    .filter { model.fetchStates[$0] != lastFetch[$0] }
-                for (i, s) in model.shots.enumerated() where ids.contains(s.id) { changed.insert(i) }
+                diffKeys(model.fetchStates, lastFetch, into: &changed)
                 lastFetch = model.fetchStates
             }
             guard !changed.isEmpty else { return }
+            // Through the snapshot: a diffable data source's collection view
+            // asserts on reconfigureItems(at:) called on it directly.
             var snap = dataSource.snapshot()
-            let known = Set(snap.itemIdentifiers)
-            let items = changed.filter { known.contains($0) }
+            let items = changed.filter { snap.indexOfItem($0) != nil }
             guard !items.isEmpty else { return }
             snap.reconfigureItems(Array(items))
             dataSource.apply(snap, animatingDifferences: false)
+        }
+
+        /// Catalog indices of the ids whose value differs between the maps.
+        private func diffKeys(_ new: [String: String], _ old: [String: String], into changed: inout Set<Int>) {
+            for (id, v) in new where old[id] != v {
+                if let i = idToIndex[id] { changed.insert(i) }
+            }
+            for id in old.keys where new[id] == nil {
+                if let i = idToIndex[id] { changed.insert(i) }
+            }
         }
 
         private func diffChars(_ new: [Character], _ old: inout [Character], into changed: inout Set<Int>) {
@@ -327,6 +342,7 @@ struct TimelineCollection: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ sv: UIScrollView) {
+            scheduleHint()
             guard let scrub, let cv else { return }
             computeMarksIfNeeded()
             let f = Double((sv.contentOffset.y + cv.adjustedContentInset.top) / scrollableHeight(cv)).clamped01
@@ -354,7 +370,28 @@ struct TimelineCollection: UIViewRepresentable {
 
         func collectionView(_ cv: UICollectionView, willDisplay cell: UICollectionViewCell,
                             forItemAt ip: IndexPath) {
-            if let index = dataSource.itemIdentifier(for: ip) { model.hint(index) }
+            scheduleHint()
+        }
+
+        // The engine's thumbnail sweep works outward from a hinted index. One
+        // hint per cell as it appeared was hundreds of requests a second
+        // through a fling or a scrubber drag, each waking the engine; the
+        // hint that matters is where the scroll comes to rest, as on web and
+        // Android: the cell mid-screen, once it has been still a moment.
+        private var hintTask: Task<Void, Never>?
+        private var lastHint = -1
+        private func scheduleHint() {
+            hintTask?.cancel()
+            hintTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self, let cv = self.cv else { return }
+                let mid = CGPoint(x: cv.bounds.midX, y: cv.bounds.midY)
+                guard let ip = cv.indexPathForItem(at: mid) ?? cv.indexPathsForVisibleItems.min(),
+                      let index = self.dataSource.itemIdentifier(for: ip),
+                      index != self.lastHint else { return }
+                self.lastHint = index
+                self.model.hint(index)
+            }
         }
     }
 }

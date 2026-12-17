@@ -64,11 +64,14 @@ struct AppState: Decodable {
     let cursor: Int
     let shots: [Shot]
     let decisions: [String: String]
+    /// Hand back to fetchStatus so it only re-sends decisions that changed.
+    /// Absent from an older engine.
+    let decisionsRev: String?
     let counts: [String: Int]
     let importStatus: ImportStatus?
 
     enum CodingKeys: String, CodingKey {
-        case backend, camera, cursor, shots, decisions, counts
+        case backend, camera, cursor, shots, decisions, decisionsRev, counts
         case importStatus = "import"
     }
 }
@@ -76,7 +79,10 @@ struct AppState: Decodable {
 // /api/status — live link + progress, polled while culling.
 struct EngineStatus: Decodable {
     let counts: [String: Int]
-    let decisions: [String: String]
+    /// Every decision on the card — only present when it changed since the
+    /// decisionsRev the poll passed (always, from an engine that predates it).
+    let decisions: [String: String]?
+    let decisionsRev: String?
     let fetch: [String: String]     // shot id -> fetching | ready | failed
     let bulkSick: Bool
     let partSick: Bool
@@ -86,7 +92,7 @@ struct EngineStatus: Decodable {
     let pending: PendingImport?
 
     enum CodingKeys: String, CodingKey {
-        case counts, decisions, fetch, bulkSick, partSick, streaming, posters, pending
+        case counts, decisions, decisionsRev, fetch, bulkSick, partSick, streaming, posters, pending
         case importStatus = "import"
     }
 }
@@ -99,12 +105,13 @@ struct ThumbInfo: Decodable {
     let immich: String      // '1' = already uploaded
 }
 
-// Focus data from the engine's sweep. `scores` grows as it progresses; `best`
-// is the sharpest frame of each burst — the only focus comparison that means
-// anything, since the raw score tracks how much texture a scene has as much as
-// whether it's in focus. Grouping is done engine-side from EXIF capture times.
+// Focus data from the engine's sweep. `best` is the sharpest frame of each
+// burst — the only focus comparison that means anything, since the raw score
+// tracks how much texture a scene has as much as whether it's in focus.
+// Grouping is done engine-side from EXIF capture times. Raw scores are asked
+// to be left out (?scores=0): nothing here reads them, and they are a
+// whole-card map.
 struct SharpnessInfo: Decodable {
-    let scores: [String: Double]
     let best: [String]?
 }
 
@@ -127,8 +134,15 @@ final class API {
 
     func fetchState() async throws -> AppState { try await get("api/state") }
     func fetchThumbs() async throws -> ThumbInfo { try await get("api/thumbs") }
-    func fetchSharpness() async throws -> SharpnessInfo { try await get("api/sharpness") }
-    func fetchStatus() async throws -> EngineStatus { try await get("api/status") }
+    func fetchSharpness() async throws -> SharpnessInfo {
+        try await get("api/sharpness", query: [.init(name: "scores", value: "0")])
+    }
+    /// Pass the last decisionsRev seen and an unchanged decisions map is left
+    /// out of the answer — it is most of the payload on a big card.
+    func fetchStatus(decisionsRev: String = "") async throws -> EngineStatus {
+        guard !decisionsRev.isEmpty else { return try await get("api/status") }
+        return try await get("api/status", query: [.init(name: "decisionsRev", value: decisionsRev)])
+    }
 
     func setCursor(_ index: Int) async { await post("api/cursor", ["index": index]) }
     func setThumbHint(_ index: Int) async { await post("api/thumbhint", ["index": index]) }
@@ -191,8 +205,13 @@ final class API {
         return keyed(c.url!)
     }
 
-    private func get<T: Decodable>(_ path: String) async throws -> T {
-        var req = URLRequest(url: base.appendingPathComponent(path))
+    private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
+        var url = base.appendingPathComponent(path)
+        if !query.isEmpty, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            c.queryItems = query
+            url = c.url ?? url
+        }
+        var req = URLRequest(url: url)
         if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
         let (data, _) = try await URLSession.shared.data(for: req)
         return try JSONDecoder().decode(T.self, from: data)

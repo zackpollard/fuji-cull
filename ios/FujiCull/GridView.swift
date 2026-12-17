@@ -97,8 +97,6 @@ final class GridModel: ObservableObject {
     // paging, and only a timeline tap / KEEP / REJECT moves to the next shot.
     @Published var viewerZoomed = false
     func setViewerZoomed(_ v: Bool) { if viewerZoomed != v { viewerZoomed = v } }
-    /// Focus scores by shot id, from the engine's sweep. Absent = unmeasured.
-    @Published private(set) var sharp: [String: Double] = [:]
     /// Shots that are the sharpest frame of their burst (engine-computed).
     @Published private(set) var focusBest: Set<String> = []
     @Published private(set) var cameraID = ""
@@ -109,6 +107,14 @@ final class GridModel: ObservableObject {
     private var api: API?
     private var pollTask: Task<Void, Never>?
     private var posterTask: Task<Void, Never>?
+
+    /// The status poll gets the decisions map only when it changed since the
+    /// revision handed back. A local edit makes `decisions` differ from that
+    /// revision — and a save that failed would leave it differing for good —
+    /// so every edit forgets it and the next poll brings the whole map.
+    private var decisionsRev = ""
+    private var localEdits = 0
+    private func editedDecisions() { localEdits += 1; decisionsRev = "" }
 
     func attach(base: URL?, key: String = "") {
         guard api == nil, let base else { return }
@@ -129,6 +135,7 @@ final class GridModel: ObservableObject {
                 shots = st.shots
                 groups = grouped
                 decisions = st.decisions
+                decisionsRev = st.decisionsRev ?? ""
                 counts = st.counts
                 cursor = st.cursor
                 cameraID = st.camera ?? ""
@@ -152,7 +159,6 @@ final class GridModel: ObservableObject {
                 // Scores creep forward far slower than thumbs, and the payload
                 // is a whole map — poll it every ~10th round, not every round.
                 if sharpTick % 10 == 0, let s = await poll.run("sharpness", { try await api.fetchSharpness() }), let self {
-                    if s.scores.count != self.sharp.count { self.sharp = s.scores }
                     let best = Set(s.best ?? [])
                     if best != self.focusBest { self.focusBest = best }
                 }
@@ -168,22 +174,34 @@ final class GridModel: ObservableObject {
                     if t.immich != rawImmich { rawImmich = t.immich; self.immichChars = Array(t.immich) }
                     if t.have != self.haveThumbs { self.haveThumbs = t.have }
                 }
-                if let st = await poll.run("status", { try await api.fetchStatus() }), let self {
+                let rev = self?.decisionsRev ?? "", edits = self?.localEdits ?? 0
+                if let st = await poll.run("status", { try await api.fetchStatus(decisionsRev: rev) }), let self {
                     let sick = st.bulkSick || st.partSick
                     if sick != self.sick { self.sick = sick }
                     if st.posters != self.enginePosters { self.enginePosters = st.posters }
-                    if st.decisions != self.decisions { self.decisions = st.decisions }
+                    // An edit made while this poll was out is newer than its
+                    // answer; the next poll, revision forgotten, has it.
+                    if edits == self.localEdits {
+                        if let d = st.decisions, d != self.decisions { self.decisions = d }
+                        self.decisionsRev = st.decisionsRev ?? ""
+                    }
                     if st.counts != self.counts { self.counts = st.counts }
                     if st.fetch != self.fetchStates { self.fetchStates = st.fetch }
                     if st.importStatus != self.importStatus { self.importStatus = st.importStatus }
                     if st.pending != self.pendingImport { self.pendingImport = st.pending }
                     self.startPosterSweepIfNeeded()
                     if let imp = st.importStatus {
+                        // assigned only on change, like everything above: an
+                        // import that ended in an error used to re-set the
+                        // same message — and re-render every observer — on
+                        // every poll from then on
+                        var next = self.importing
                         if imp.running {
-                            self.importing = "importing \(imp.done)/\(imp.total)"
-                        } else if !self.importing.isEmpty, self.importing != "import done" {
-                            self.importing = imp.error.isEmpty ? "import done" : imp.error
+                            next = "importing \(imp.done)/\(imp.total)"
+                        } else if !next.isEmpty, next != "import done" {
+                            next = imp.error.isEmpty ? "import done" : imp.error
                         }
+                        if next != self.importing { self.importing = next }
                     }
                 }
                 // poll fast while thumbnails are still landing, then back off
@@ -285,11 +303,13 @@ final class GridModel: ObservableObject {
         let current = decisions[shot.id] ?? ""
         let next = current == d ? "" : d
         decisions[shot.id] = next
+        editedDecisions()
         Task { await api?.decide(shot.id, next) }
     }
 
     func setDecision(_ shot: Shot, _ d: String) {
         decisions[shot.id] = d
+        editedDecisions()
         Task { await api?.decide(shot.id, d) }
     }
 
@@ -298,6 +318,7 @@ final class GridModel: ObservableObject {
     func clearKeeps() async -> [String]? {
         guard let api, let r = await api.clearKeeps(), let ids = r.cleared else { return nil }
         for id in ids { decisions[id] = nil }
+        editedDecisions()
         counts = r.counts
         return ids
     }
@@ -306,6 +327,7 @@ final class GridModel: ObservableObject {
     func restoreKeeps(_ ids: [String]) async -> Bool {
         guard let api, let r = await api.setDecisions(ids, "keep") else { return false }
         for id in ids { decisions[id] = "keep" }
+        editedDecisions()
         counts = r.counts
         return true
     }

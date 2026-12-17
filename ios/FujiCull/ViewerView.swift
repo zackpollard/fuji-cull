@@ -456,14 +456,26 @@ struct ZoomableImage: View {
         model?.viewerPan = offset
         model?.setViewerZoomed(scale > 1.01)
         ensureFullRes()
+        dropFullRes()
     }
 
-    /// The peaking overlay for the frame on screen. Keyed by url + whether
-    /// we've swapped to the original, so zooming rebuilds it against the
-    /// sharper pixels instead of reusing the preview's edges.
+    /// Back at fit, the preview already has every pixel the screen can show.
+    /// Swap it back in and the original (~104 MB decoded) stays only in the
+    /// store's small originals cache, where the next zoom finds it, instead of
+    /// pinned to this page for as long as the pager keeps the page alive.
+    private func dropFullRes() {
+        guard scale <= 1.01, showingFull, let url,
+              let preview = FullImageStore.shared.image(for: url) else { return }
+        showingFull = false
+        image = preview
+    }
+
+    /// The peaking overlay for the frame on screen. FocusPeaking keys it by
+    /// the image's pixel size as well, so zooming rebuilds it against the
+    /// original's sharper pixels instead of reusing the preview's edges.
     private func peakOverlay(for img: UIImage) -> UIImage? {
         guard let url else { return nil }
-        return FocusPeaking.overlay(for: img, key: "\(url.absoluteString)|\(showingFull)")
+        return FocusPeaking.overlay(for: img, key: url.absoluteString)
     }
 
     /// Once zoomed in, quietly upgrade the displayed preview to the original
@@ -474,7 +486,7 @@ struct ZoomableImage: View {
         showingFull = true
         Task {
             if let full = await FullImageStore.shared.load(fullURL) {
-                image = full
+                if showingFull { image = full } // unless zoomed back out meanwhile
             } else {
                 showingFull = false // let a later zoom retry
             }

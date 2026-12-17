@@ -18,9 +18,10 @@ final class ThumbCache {
     }
 
     /// Generous HTTP cache for the loopback thumb responses (the engine marks
-    /// them immutable). Call once at startup.
+    /// them immutable). Call once at startup. The disk tier is the one that
+    /// matters; repeats in memory are served decoded, by ThumbCache.
     static func bumpURLCache() {
-        URLCache.shared = URLCache(memoryCapacity: 64 << 20, diskCapacity: 256 << 20)
+        URLCache.shared = URLCache(memoryCapacity: 16 << 20, diskCapacity: 256 << 20)
     }
 }
 
@@ -64,9 +65,13 @@ struct ThumbView: View {
             image = img
             return
         }
+        // Decoded here, off the main thread: UIImage(data:) alone defers the
+        // decode to the first draw, so a scrubber jump decoded a screenful of
+        // tiles on the main thread at once.
         guard let (data, resp) = try? await URLSession.shared.data(from: url),
               (resp as? HTTPURLResponse)?.statusCode == 200,
-              let raw = UIImage(data: data) else { return }
+              let undecoded = UIImage(data: data) else { return }
+        let raw = await undecoded.byPreparingForDisplay() ?? undecoded
         let img: UIImage
         if exifOrient > 1, let cg = raw.cgImage {
             img = UIImage(cgImage: cg, scale: raw.scale, orientation: Self.uiOrientation(exifOrient))

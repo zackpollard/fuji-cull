@@ -149,8 +149,11 @@ final class Engine: ObservableObject {
             var waited = 0
             while !ICCTransport.shared.connected() {
                 if Task.isCancelled { return }
-                status = "waiting for the camera…"
-                cameraStatus = ICCTransport.shared.status
+                // on change only: each set re-renders every observer, and on
+                // a device this loop runs for as long as no camera is plugged in
+                if status != "waiting for the camera…" { status = "waiting for the camera…" }
+                let cs = ICCTransport.shared.status
+                if cs != cameraStatus { cameraStatus = cs }
                 #if targetEnvironment(simulator)
                 if waited >= 8 { break }   // ~2s: no camera is ever coming here
                 #endif
@@ -319,20 +322,9 @@ final class Engine: ObservableObject {
         if !r {
             // connect screen only; the grid never renders this string and the
             // log sheet fetches its own copy on demand
-            let tail = Self.lastLines(timed("fullLog") { e.fullLog() }, 30)
+            let tail = timed("logTail") { e.logTail(30) }
             if tail != log { log = tail }
         }
-    }
-
-    private static func lastLines(_ s: String, _ n: Int) -> String {
-        var lines = [Substring]()
-        var end = s.endIndex
-        while lines.count < n, let nl = s[..<end].lastIndex(of: "\n") {
-            lines.append(s[s.index(after: nl)..<end])
-            end = nl
-        }
-        if lines.count < n { lines.append(s[..<end]) }
-        return lines.reversed().joined(separator: "\n")
     }
 
     // MARK: - passthroughs

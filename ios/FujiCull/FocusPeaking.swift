@@ -19,7 +19,16 @@ import UIKit
 enum FocusPeaking {
     /// Shared GPU context — building one per frame would dwarf the filter cost.
     private static let ctx = CIContext(options: [.useSoftwareRenderer: false])
-    private static let cache = NSCache<NSString, UIImage>()
+    /// Each overlay has the frame's own pixel count: ~20 MB over a preview,
+    /// ~104 MB over a 26 MP original. Unbounded, one per shot flicked past
+    /// piled up until the system stepped in; this keeps the frames around the
+    /// cursor (the pager holds a few pages) and drops the rest.
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 256 << 20
+        c.countLimit = 6
+        return c
+    }()
 
     /// Peaking colour: saturated red, which reads far more clearly against real
     /// photo content than the cyan this started as. It sits near the reject hue,
@@ -36,7 +45,12 @@ enum FocusPeaking {
     /// filter chain fails, in which case the caller just shows no overlay.
     static func overlay(for image: UIImage, key: String,
                         threshold: Double = defaultThreshold) -> UIImage? {
-        let ck = "\(key)|\(threshold)" as NSString
+        // Keyed on the pixels actually handed in, not on what the caller is
+        // about to show: the viewer flags "original" before the original has
+        // arrived, and an overlay built from the preview in that gap used to
+        // be cached as the original's — preview-resolution edges at zoom.
+        let px = "\(Int(image.size.width * image.scale))x\(Int(image.size.height * image.scale))"
+        let ck = "\(key)|\(px)|\(threshold)" as NSString
         if let hit = cache.object(forKey: ck) { return hit }
         guard let cg = image.cgImage else { return nil }
         let src = CIImage(cgImage: cg)
