@@ -782,9 +782,13 @@ private fun CullScreen(
                 items(
                     count = rows.size,
                     key = { r ->
+                        // Headers follow catalog order, so a month or day
+                        // that comes round again (a camera clock reset, a
+                        // second body's files) gets a second header. The row
+                        // number keeps its key unique: a repeated key throws.
                         when (val row = rows[r]) {
-                            is TimelineRow.MonthHeader -> "m:" + row.month
-                            is TimelineRow.DayHeader -> "d:" + row.label
+                            is TimelineRow.MonthHeader -> "m:$r:" + row.month
+                            is TimelineRow.DayHeader -> "d:$r:" + row.label
                             is TimelineRow.Cell -> row.shot.id
                         }
                     },

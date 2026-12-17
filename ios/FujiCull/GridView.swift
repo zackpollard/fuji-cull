@@ -364,6 +364,16 @@ final class GridModel: ObservableObject {
         var monthDays: [DayGroup] = []
         var dayCells: [Int] = []
         var monthLabel = "", dayLabel = "", monthID = "", dayID = ""
+        // Groups follow catalog order, so a day or month that comes round
+        // again later (a camera clock reset, a second body's files) opens a
+        // second group. Its id must still be unique: the timeline's diffable
+        // snapshot aborts the app on a repeated section.
+        var used: [String: Int] = [:]
+        func unique(_ id: String) -> String {
+            let n = used[id, default: 0]
+            used[id] = n + 1
+            return n == 0 ? id : "\(id)#\(n)"
+        }
 
         func flushDay() {
             guard !dayCells.isEmpty else { return }
@@ -384,12 +394,12 @@ final class GridModel: ObservableObject {
             if month != curMonth {
                 flushMonth()
                 curMonth = month; curDay = "\u{0}"
-                monthID = month; monthLabel = prettyMonth(month)
+                monthID = unique(month); monthLabel = prettyMonth(month)
             }
             if day != curDay {
                 flushDay()
                 curDay = day
-                dayID = "\(month)/\(day)"; dayLabel = prettyDay(day)
+                dayID = unique("\(month)/\(day)"); dayLabel = prettyDay(day)
             }
             dayCells.append(i)
         }
