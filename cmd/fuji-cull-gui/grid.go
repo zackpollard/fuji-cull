@@ -148,10 +148,18 @@ func (u *ui) drawGrid() {
 		}
 	}
 
-	// Preload just past the fold with whatever decode budget is left.
+	// Preload just past the fold with whatever decode budget is left — one
+	// screen's worth, no further. Unbounded, this walked on through the whole
+	// card: 9,900 thumbnails against a 1,500-texture cache, so it evicted the
+	// rows it had just loaded and decoded them again, forever — a third of a
+	// core with the grid sitting still.
 	for r := first; r < len(tl.rows) && decodes < 12; r++ {
 		row := tl.rows[r]
-		if row.kind != tlCells || top+row.y-u.gridScrollY < h {
+		y := top + row.y - u.gridScrollY
+		if y >= h+viewH {
+			break
+		}
+		if row.kind != tlCells || y < h {
 			continue // already drawn or a header
 		}
 		for c := 0; c < row.n && decodes < 12; c++ {

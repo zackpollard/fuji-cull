@@ -21,12 +21,9 @@ func tameCameraDaemons() {
 	go func() {
 		logged := false
 		for {
-			killed := false
-			for _, d := range []string{"ptpcamerad", "mscamerad", "PTPCamera"} {
-				if exec.Command("pkill", "-x", d).Run() == nil {
-					killed = true
-				}
-			}
+			// One pkill for all three (exact-match alternation), not one each:
+			// this runs for the app's whole life.
+			killed := exec.Command("pkill", "-x", "ptpcamerad|mscamerad|PTPCamera").Run() == nil
 			if killed && !logged {
 				log.Printf("macos: stopping Image Capture camera daemons (they fight for the MTP device)")
 				logged = true

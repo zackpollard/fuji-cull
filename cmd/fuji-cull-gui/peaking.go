@@ -163,6 +163,20 @@ type peaker struct {
 	box   [2]int
 	built map[string]*turbo.Image
 	order []string // insertion order, for a bounded cache
+
+	onDone func() // an overlay was built, so an idle UI draws it
+	// kick wakes the worker: a different shot or box is wanted, or a decode
+	// landed that it may be waiting for. With its overlay built it sleeps
+	// on this instead of re-checking every 20 ms for the app's whole life.
+	kick chan struct{}
+}
+
+// poke wakes the worker; never blocks.
+func (p *peaker) poke() {
+	select {
+	case p.kick <- struct{}{}:
+	default:
+	}
 }
 
 // peakCache is how many built overlays to keep. Small on purpose: each one is
@@ -171,7 +185,7 @@ type peaker struct {
 const peakCache = 3
 
 func newPeaker(pool *decodePool) *peaker {
-	p := &peaker{pool: pool, built: map[string]*turbo.Image{}}
+	p := &peaker{pool: pool, built: map[string]*turbo.Image{}, kick: make(chan struct{}, 1)}
 	go p.worker()
 	return p
 }
@@ -181,7 +195,10 @@ func newPeaker(pool *decodePool) *peaker {
 func (p *peaker) Want(id string, boxW, boxH int) *turbo.Image {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.want, p.box = id, [2]int{boxW, boxH}
+	if box := [2]int{boxW, boxH}; id != p.want || box != p.box {
+		p.want, p.box = id, box
+		p.poke()
+	}
 	return p.built[id]
 }
 
@@ -192,14 +209,17 @@ func (p *peaker) worker() {
 		have := id == "" || p.built[id] != nil
 		p.mu.Unlock()
 		if have {
-			time.Sleep(20 * time.Millisecond)
+			<-p.kick
 			continue
 		}
 		// Wait for the full-resolution decode the viewer asked for on our
 		// behalf; a fitted one would make a soft frame look sharp.
 		d := p.pool.Get(id)
 		if d == nil || d.img == nil || d.err != nil || !d.full {
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-p.kick:
+			case <-time.After(20 * time.Millisecond):
+			}
 			continue
 		}
 		ov := shrinkMax(edgeOverlay(d.img), box[0], box[1])
@@ -213,6 +233,9 @@ func (p *peaker) worker() {
 			}
 		}
 		p.mu.Unlock()
+		if p.onDone != nil {
+			p.onDone()
+		}
 	}
 }
 
@@ -231,6 +254,7 @@ func (u *ui) peakTex(id string, st sdl.Rect) *texEntry {
 	if err != nil {
 		return nil
 	}
+	u.frameWork = true
 	u.peaks.put(id, te)
 	return te
 }

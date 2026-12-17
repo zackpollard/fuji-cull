@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeSource reports a fixed set of shots as buffered; everything else blocks
@@ -121,5 +122,92 @@ func TestSetWantReleasesStaleWaiter(t *testing.T) {
 	p.SetWant([]string{"b", "c", "a"}) // cursor moved to b
 	if j.ctx.Err() == nil {
 		t.Error("worker still blocked on a after the cursor moved to b")
+	}
+}
+
+// countingSource counts how often the pool asks the engine about readiness —
+// the cost of a worker that re-checks on a timer instead of sleeping.
+type countingSource struct {
+	fakeSource
+	asks int
+}
+
+func (c *countingSource) ImagePathIfReady(id string) (string, bool) {
+	c.mu.Lock()
+	c.asks++
+	c.mu.Unlock()
+	return c.fakeSource.ImagePathIfReady(id)
+}
+
+func (c *countingSource) askCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.asks
+}
+
+// Idle workers sleep until there is something to decode, then wake for it.
+// They used to re-check every 15 ms each — ten workers, ~660 wake-ups a second,
+// each walking the window through the engine's lock — with nothing to do.
+func TestIdleWorkersSleepUntilWanted(t *testing.T) {
+	src := &countingSource{fakeSource: fakeSource{ready: map[string]bool{"a": true}}}
+	p := newDecodePool(src, 4)
+	p.SetBox(800, 600)
+
+	rounds := func() int {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.rounds
+	}
+	time.Sleep(50 * time.Millisecond) // let the workers settle into waiting
+	before := rounds()
+	time.Sleep(200 * time.Millisecond)
+	if n := rounds() - before; n > 0 {
+		t.Fatalf("idle workers looked for work %d times in 200 ms with nothing wanted", n)
+	}
+
+	// "a" is buffered but not a real file, so its decode fails — which still
+	// proves a worker woke, claimed it and banked the outcome.
+	p.SetWant([]string{"a"})
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Get("a") == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("no worker woke for a newly wanted frame")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Done with everything wanted: asleep again, and SetWant with the same
+	// window — the render loop's every frame — does not wake them.
+	time.Sleep(50 * time.Millisecond)
+	before, asks := rounds(), src.askCount()
+	for i := 0; i < 20; i++ {
+		p.SetWant([]string{"a"})
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := rounds() - before; n > 0 {
+		t.Fatalf("workers looked for work %d times in 200 ms with the window decoded", n)
+	}
+	if n := src.askCount() - asks; n > 0 {
+		t.Fatalf("workers asked the engine %d times in 200 ms with the window decoded", n)
+	}
+}
+
+// A frame still on the camera is re-checked by one worker, and decoded as soon
+// as it lands — nothing announces that, so this is the one wait that polls.
+func TestFrameLandingOnDiskIsPickedUp(t *testing.T) {
+	src := &countingSource{fakeSource: fakeSource{ready: map[string]bool{}}}
+	p := newDecodePool(src, 4)
+	p.SetBox(800, 600)
+	p.SetWant([]string{"cur", "b"}) // "cur" blocks in WaitImage; "b" is not on disk yet
+	time.Sleep(60 * time.Millisecond)
+	src.mu.Lock()
+	src.ready["b"] = true
+	src.mu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Get("b") == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a frame that landed on disk was never decoded")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"math"
@@ -21,10 +22,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -63,6 +67,9 @@ type decoded struct {
 	// is enough to display, but not to judge critical focus or to zoom into,
 	// so those callers ask for a re-decode and wait for this.
 	full bool
+	// fullJob: decoded at native size because it was asked for (WantFull),
+	// not merely because the fit needed every pixel. These are the big ones.
+	fullJob bool
 }
 
 // imageSource is what the decode pool needs of the engine: what is already in
@@ -95,15 +102,35 @@ type decodePool struct {
 	// window around the cursor is a dozen frames and re-decoding them all at
 	// full size would give back everything the fit above buys.
 	fullWant string
+	// onDone is called after each decode lands, so an idle UI draws it.
+	onDone func()
+
+	// Idle workers sleep on cond until gen moves — bumped by anything that can
+	// make new work — rather than each re-checking every 15 ms; one worker at
+	// a time (polling) keeps checking for frames still on their way off the
+	// camera, which nothing announces.
+	cond    *sync.Cond
+	gen     uint64
+	polling bool
+	rounds  int // times a worker looked for work (guarded by mu; tests read it)
 }
 
 func newDecodePool(app imageSource, workers int) *decodePool {
 	p := &decodePool{app: app, inflight: map[string]context.CancelFunc{},
 		done: map[string]*decoded{}, waiters: map[string]bool{}}
+	p.cond = sync.NewCond(&p.mu)
 	for i := 0; i < workers; i++ {
 		go p.worker()
 	}
 	return p
+}
+
+// bumpLocked tells sleeping workers the pool has changed.
+func (p *decodePool) bumpLocked() {
+	p.gen++
+	if p.cond != nil { // nil in a pool built without workers (tests)
+		p.cond.Broadcast()
+	}
 }
 
 // SetWant replaces the priority list (called each frame with the cursor
@@ -119,7 +146,12 @@ func newDecodePool(app imageSource, workers int) *decodePool {
 // running, so bytes already on the way are still banked.
 func (p *decodePool) SetWant(ids []string) {
 	p.mu.Lock()
+	if slices.Equal(ids, p.want) {
+		p.mu.Unlock() // the usual case: called every frame, cursor unmoved
+		return
+	}
 	p.want = ids
+	p.bumpLocked()
 	wanted := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		wanted[id] = true
@@ -150,6 +182,7 @@ func (p *decodePool) SetBox(w, h int) {
 	}
 	grew := w > p.boxW || h > p.boxH
 	p.boxW, p.boxH = w, h
+	p.bumpLocked()
 	if !grew {
 		return
 	}
@@ -165,8 +198,31 @@ func (p *decodePool) SetBox(w, h int) {
 // blank while the re-decode runs.
 func (p *decodePool) WantFull(id string) {
 	p.mu.Lock()
-	p.fullWant = id
+	if p.fullWant != id {
+		p.fullWant = id
+		p.bumpLocked()
+	}
 	p.mu.Unlock()
+}
+
+// KeepFull drops native-size decodes for every shot but cur and prev; the
+// window re-decodes them at stage size. A frame settled on is decoded whole
+// (~104 MB for 26 MP) and was kept until the window moved past it, so browsing
+// held a dozen or more — gigabytes — of which only the one on screen needs
+// every pixel. The one just left keeps its own, so flicking back to compare is
+// as instant as it was.
+func (p *decodePool) KeepFull(cur, prev string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fullWant != cur && p.fullWant != prev {
+		p.fullWant = "" // or a worker would decode it whole all over again
+	}
+	for id, d := range p.done {
+		if d.fullJob && id != cur && id != prev {
+			delete(p.done, id)
+		}
+	}
+	p.bumpLocked() // the window wants stage-sized frames for those back
 }
 
 func (p *decodePool) Get(id string) *decoded {
@@ -175,6 +231,7 @@ func (p *decodePool) Get(id string) *decoded {
 	d := p.done[id]
 	if d != nil && d.err != nil && time.Since(d.when) > 3*time.Second {
 		delete(p.done, id) // auto-retry: forget the failure
+		p.bumpLocked()
 		return nil
 	}
 	return d
@@ -227,20 +284,55 @@ func (p *decodePool) needsWorkLocked(id string) bool {
 	return d == nil || (d.err == nil && !d.full && id == p.fullWant)
 }
 
+// await blocks until a decode can be claimed, and claims it.
+func (p *decodePool) await() job {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for {
+		p.rounds++
+		j, ok, onCamera := p.nextLocked()
+		if ok {
+			p.bumpLocked() // another worker may find more to claim
+			return j
+		}
+		if onCamera && !p.polling {
+			// Something wanted is still coming off the camera, and nothing
+			// says when it lands: re-check shortly. One poller is enough.
+			p.polling = true
+			p.mu.Unlock()
+			time.Sleep(15 * time.Millisecond)
+			p.mu.Lock()
+			p.polling = false
+			continue
+		}
+		for gen := p.gen; p.gen == gen; {
+			p.cond.Wait()
+		}
+	}
+}
+
+// next claims the most urgent decode without waiting for one.
 func (p *decodePool) next() (job, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	claim := func(id string, waits bool) (job, bool) {
+	j, ok, _ := p.nextLocked()
+	return j, ok
+}
+
+// nextLocked claims the most urgent decode there is. Finding none, onCamera
+// says whether that is only because a wanted frame is not on disk yet.
+func (p *decodePool) nextLocked() (j job, ok, onCamera bool) {
+	claim := func(id string, waits bool) (job, bool, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		p.inflight[id] = cancel
 		if waits {
 			p.waiters[id] = true
 		}
 		return job{id: id, ctx: ctx, boxW: p.boxW, boxH: p.boxH,
-			full: id == p.fullWant, waits: waits}, true
+			full: id == p.fullWant, waits: waits}, true, false
 	}
 	if len(p.want) == 0 {
-		return job{}, false
+		return job{}, false, false
 	}
 	// The shot under the cursor goes first even when it has to come off the
 	// camera — it is the one being looked at, and making it queue behind a
@@ -252,6 +344,7 @@ func (p *decodePool) next() (job, bool) {
 		if len(p.waiters) < maxFetchWaiters {
 			return claim(id, true)
 		}
+		onCamera = true
 	}
 	// Everything else is decoded from disk only. The engine pulls the window
 	// ahead in batches on its own; a worker blocked here would be a worker
@@ -263,27 +356,25 @@ func (p *decodePool) next() (job, bool) {
 		if _, ok := p.app.ImagePathIfReady(id); ok {
 			return claim(id, false)
 		}
+		onCamera = true
 	}
-	return job{}, false
+	return job{}, false, onCamera
 }
 
 func (p *decodePool) worker() {
 	for {
-		j, ok := p.next()
-		if !ok {
-			time.Sleep(15 * time.Millisecond)
-			continue
-		}
+		j := p.await()
 		id, ctx := j.id, j.ctx
 		path, err := p.app.WaitImage(ctx, id) // camera fetch if not buffered
 		if j.waits {
 			p.mu.Lock()
 			delete(p.waiters, id)
+			p.bumpLocked() // the waiter slot is free again
 			p.mu.Unlock()
 		}
 		var d decoded
 		d.when = time.Now()
-		d.full = j.full
+		d.full, d.fullJob = j.full, j.full
 		if err != nil {
 			d.err = err
 		} else if j.full {
@@ -297,6 +388,11 @@ func (p *decodePool) worker() {
 			d.full = true
 		}
 		p.mu.Lock()
+		// Read before releasing the context below, which cancels it too:
+		// checked after, every failure read as a cancellation and went
+		// unbanked, so a file that cannot decode was claimed and failed again
+		// back to back instead of resting for Get's three seconds.
+		cancelled := ctx.Err() != nil
 		if cancel := p.inflight[id]; cancel != nil {
 			cancel() // release the context's timer
 		}
@@ -304,10 +400,14 @@ func (p *decodePool) worker() {
 		// A cancelled wait is the cursor having moved on, not a failure of
 		// this shot: leaving the error banked would make Get serve it as a
 		// failed decode for the next three seconds if the cursor came back.
-		if ctx.Err() == nil || d.err == nil {
+		if !cancelled || d.err == nil {
 			p.done[id] = &d
 		}
+		p.bumpLocked()
 		p.mu.Unlock()
+		if p.onDone != nil {
+			p.onDone()
+		}
 	}
 }
 
@@ -327,7 +427,8 @@ type texEntry struct {
 	// pads the rest black. Zero means the whole texture.
 	pic    sdl.Rect
 	used   time.Time
-	orient int // EXIF orientation baked into the pixels (thumbs only)
+	orient int  // EXIF orientation baked into the pixels (thumbs only)
+	full   bool // uploaded from a native-size decode (see shedFullTextures)
 }
 
 // picRect is the source rectangle to draw the photograph from.
@@ -436,8 +537,8 @@ type ui struct {
 	// "clear all keeps" (Shift+C twice, see clearkeeps.go)
 	clearArmedAt  time.Time // when the first press armed it; zero = disarmed
 	clearArmedMsg string    // what the armed confirmation says would go
-	noteMsg         string // transient one-line note
-	noteUntil       int
+	noteMsg       string    // transient one-line note
+	noteUntil     time.Time // when the note stops showing
 
 	full      *texCache       // full-res textures
 	peaks     *texCache       // focus-peaking overlays (built from the same frames)
@@ -488,8 +589,29 @@ type ui struct {
 	camBulkSick bool              // camera transfer breakers (stale-buffer bug)
 	camPartSick bool
 	frameN      int
-	lastWinW    int32
-	lastWinH    int32
+	lastRefresh time.Time // when the engine snapshots above were last taken
+
+	// Header counters, derived from the snapshots above when they refresh
+	// rather than recounted over the whole card on every frame.
+	thumbHave, thumbTotal, thumbHealing int
+	mdKnown, mdTotal                    int
+	keepN, rejectN                      int
+	decisionsDirty                      bool // u.decisions changed: recount
+	// decisionsRev is the engine revision u.decisions was last adopted at.
+	// A local edit forgets it (see editedDecisions), so the next refresh
+	// takes the engine's map whole rather than trusting the local copy.
+	decisionsRev string
+
+	// Render pacing (see run): the loop draws at the display's rate only while
+	// something is moving, and otherwise waits for input.
+	lastInput  time.Time // last SDL event that was not a wake-up
+	frameWork  bool      // this frame uploaded or decoded something; more may follow
+	prevShot   string    // the shot the cursor was on before this one
+	lastChange time.Time // last time background work changed what is drawn
+	lastSig    snapSig   // what the last engine snapshot looked like
+
+	lastWinW int32
+	lastWinH int32
 
 	mode int // modeViewer | modeGrid | modeImport | modeSettings
 
@@ -513,7 +635,7 @@ type ui struct {
 	userCols       int  // grid columns; 0 = auto (width-derived)
 	scrubDrag      bool // dragging the timeline scrubber
 	tl             timeline
-	rescanMsgUntil int // frameN until which the rescan note shows
+	rescanMsgUntil time.Time // when the rescan note stops showing
 
 	impDest   string
 	impAlbum  string
@@ -663,6 +785,18 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	setupGUILogging(*logPath)
 	setupBundleEnv()
+	startProfiler()
+	tuneGC()
+	// The sharpness sweep decodes every frame that lands in the buffer; with
+	// libjpeg-turbo linked here, it reads just their luma ~5x faster than the
+	// engine's portable decoder.
+	cull.SharpDecoder = func(path string) (image.Image, error) {
+		g, err := turbo.DecodeGrayFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return g, nil
+	}
 
 	// Prefer native Wayland over XWayland: SDL's X11 driver hands out a GLX
 	// context, and mpv's zero-copy VAAPI interop needs EGL — under GLX video
@@ -795,31 +929,166 @@ func run(app *cull.App, apiBase, apiKey string, decodeAhead, decodeBehind int) e
 		log.Printf("gui: renderer %q is not GL; software video path", info.Name)
 	}
 
-	// PRESENTVSYNC does not reliably block under native Wayland — sway
-	// withholds frame callbacks from unfocused/occluded windows and present
-	// returns immediately, spinning this loop at a full core while "idle".
-	// When a frame comes back suspiciously fast (real vsync paces frames to
-	// the refresh period), park in WaitEventTimeout: any input wakes it
-	// instantly (the event is pushed back for the next frame's handlers, so
-	// tabbing speed is untouched) and background repaints idle at ~30 fps.
+	wakeEvent = sdl.RegisterEvents(1)
+	u.pool.onDone = func() {
+		wakeUI()
+		u.peaker.poke() // it may be waiting on this very decode
+	}
+	u.peaker.onDone = wakeUI
+
+	// Frames are drawn at the display's rate only while something is moving:
+	// input in the last moment, a playing video, or frames still arriving to
+	// upload. Otherwise the loop waits for input, redrawing at idleFrame so
+	// background progress (thumbnails landing, the buffer filling, an import)
+	// still shows. Drawing every refresh regardless cost half a core on a Mac
+	// with nothing happening: up to 120 full redraws a second of a still frame.
+	// Any input wakes the wait instantly — the event is pushed back for the
+	// next frame's handlers — and so does finished background work (wakeUI).
 	for {
 		start := time.Now()
 		if !u.frame() {
 			break
 		}
-		if time.Since(start) < 5*time.Millisecond {
-			if ev := sdl.WaitEventTimeout(33); ev != nil {
-				sdl.PushEvent(ev)
+		if u.busy() {
+			// PRESENTVSYNC does not reliably block under native Wayland — sway
+			// withholds frame callbacks from unfocused/occluded windows and
+			// present returns immediately, spinning this loop at a full core.
+			// A frame back suspiciously fast (real vsync paces frames to the
+			// refresh period) parks here briefly instead.
+			if time.Since(start) < 5*time.Millisecond {
+				if ev := sdl.WaitEventTimeout(33); ev != nil {
+					sdl.PushEvent(ev)
+				}
 			}
+			continue
+		}
+		wait := calmFrameMs
+		if u.lively() {
+			wait = idleFrameMs
+		}
+		if ev := sdl.WaitEventTimeout(wait); ev != nil {
+			if ue, ok := ev.(*sdl.UserEvent); ok && ue.Type == wakeEvent {
+				// A wake-up has done its job by ending the wait. Pushed back
+				// like input it never leaves the queue: each frame took it,
+				// the next wait was handed it again, and the loop ran flat out
+				// on a wake-up nobody had sent since.
+				wakePending.Store(false)
+				u.lastChange = time.Now()
+				continue
+			}
+			sdl.PushEvent(ev)
 		}
 	}
 	return nil
 }
 
+const (
+	// idleFrameMs is the redraw interval with nothing moving but background
+	// work under way: quick enough that progress reads as live.
+	idleFrameMs = 100
+	// calmFrameMs is the interval once nothing drawn has changed for
+	// calmAfter: the header's blink and timed notes still keep their time.
+	calmFrameMs = 500
+	calmAfter   = 2 * time.Second
+	// activeLinger keeps full-rate drawing going this long after the last
+	// input — past the full-resolution settle and any trailing wheel events.
+	activeLinger = time.Second
+	// refreshEvery is how often the engine's whole-card snapshots (buffer,
+	// thumbnail, orientation and Immich states; decisions synced from other
+	// devices) are re-read.
+	refreshEvery = 500 * time.Millisecond
+)
+
+// wakeEvent is the SDL event type background work pushes to end an idle wait;
+// wakePending collapses a burst of finished decodes into one.
+var (
+	wakeEvent   uint32
+	wakePending atomic.Bool
+)
+
+// wakeUI asks the render loop for a frame now. Safe from any goroutine.
+func wakeUI() {
+	if wakeEvent == 0 || wakeEvent == ^uint32(0) || !wakePending.CompareAndSwap(false, true) {
+		return
+	}
+	sdl.PushEvent(&sdl.UserEvent{Type: wakeEvent})
+}
+
+// busy reports whether the next frame should follow straight on, paced by
+// vsync, rather than wait for input.
+func (u *ui) busy() bool {
+	return u.frameWork || time.Since(u.lastInput) < activeLinger || u.videoPlaying()
+}
+
+// lively: background work is changing what is drawn, or about to — redraw
+// often enough that it reads as live.
+func (u *ui) lively() bool {
+	return u.shots == nil || // discovery progress
+		time.Since(u.lastChange) < calmAfter ||
+		u.camBulkSick || u.camPartSick || // the alert blinks
+		u.app.ImportState().Running
+}
+
+// snapSig summarises an engine snapshot: if it has not moved, nothing the
+// snapshots feed (stripes, badges, header counters) has either.
+type snapSig struct {
+	thumbHave, thumbHealing, mdKnown int
+	ready, fetching, failed, immich  int
+	keep, reject, focusBest          int
+	bulkSick, partSick               bool
+}
+
+func (u *ui) snapshotSig() snapSig {
+	sig := snapSig{thumbHave: u.thumbHave, thumbHealing: u.thumbHealing, mdKnown: u.mdKnown,
+		keep: u.keepN, reject: u.rejectN, focusBest: len(u.focusBest),
+		bulkSick: u.camBulkSick, partSick: u.camPartSick}
+	for _, st := range u.fetchStates {
+		switch st {
+		case "ready":
+			sig.ready++
+		case "fetching":
+			sig.fetching++
+		case "failed":
+			sig.failed++
+		}
+	}
+	for i := 0; i < len(u.immich); i++ {
+		if u.immich[i] == '1' {
+			sig.immich++
+		}
+	}
+	return sig
+}
+
+// videoPlaying: a clip is on screen and running, so every refresh may carry a
+// new frame.
+func (u *ui) videoPlaying() bool {
+	return u.mpv != nil && u.videoID != "" && u.mode != modeGrid && !u.mpv.Paused()
+}
+
+// tuneGC trades a little collector time for a lot of memory. Nearly all of
+// this process's heap is decoded frames — tens of megabytes each, and pointer-
+// free, so a collection never has to scan them and costs next to nothing. But
+// Go's default target lets the heap reach twice what is live before collecting,
+// and with ~2 GB of frames live that held 6 GB after browsing thirty shots.
+// GOGC in the environment still wins.
+func tuneGC() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(25)
+	}
+}
+
 /* ── per-frame ────────────────────────────────────────────── */
 
 func (u *ui) frame() bool {
+	u.frameWork = false
 	for ev := sdl.PollEvent(); ev != nil; ev = sdl.PollEvent() {
+		if ue, ok := ev.(*sdl.UserEvent); ok && ue.Type == wakeEvent {
+			wakePending.Store(false)
+			u.lastChange = time.Now()
+			continue
+		}
+		u.lastInput = time.Now()
 		if !u.handleEvent(ev) {
 			return false
 		}
@@ -828,6 +1097,7 @@ func (u *ui) frame() bool {
 	if u.shots == nil && u.app.Ready() {
 		u.shots = u.app.Shots()
 		u.decisions = u.app.Decisions()
+		u.decisionsDirty = true
 		u.cursor = u.app.Cursor()
 		if u.cursor < 0 || u.cursor >= len(u.shots) {
 			u.cursor = 0
@@ -860,16 +1130,29 @@ func (u *ui) frame() bool {
 		u.text(u.fontSm, sub, colDim, w/2, h/2+sc(12), true)
 	} else {
 		u.frameN++
-		if u.fetchStates == nil || u.frameN%30 == 0 {
+		if u.fetchStates == nil || time.Since(u.lastRefresh) >= refreshEvery {
+			u.lastRefresh = time.Now()
 			u.fetchStates = u.app.FetchStates()
 			u.orients = u.app.Orientations()
 			u.immich = u.app.ImmichStates()
 			u.camBulkSick, u.camPartSick = u.app.CameraSick()
-			u.decisions = u.app.Decisions() // adopt cross-device synced decisions
+			// adopt cross-device synced decisions — only when they changed:
+			// the copy and the recount are each a walk of the whole map
+			if d, rev := u.app.DecisionsSince(u.decisionsRev); d != nil {
+				u.decisions, u.decisionsRev = d, rev
+				u.countDecisions()
+			}
 			// Refreshed on the same tick: the set grows as the sharpness
 			// worker scores more frames, so a burst gains its winner while
 			// you are looking at it.
 			u.focusBest = u.app.FocusBest()
+			u.countSnapshots()
+			if sig := u.snapshotSig(); sig != u.lastSig {
+				u.lastSig, u.lastChange = sig, u.lastRefresh
+			}
+		}
+		if u.decisionsDirty {
+			u.countDecisions()
 		}
 		u.updateWants()
 		// The stage is what every fitted decode is sized against. The shot on
@@ -880,7 +1163,11 @@ func (u *ui) frame() bool {
 		st := u.stageRect()
 		u.pool.SetBox(int(st.W), int(st.H))
 		if u.cursor != u.lastCursor {
+			if u.lastCursor >= 0 && u.lastCursor < len(u.shots) {
+				u.prevShot = u.shots[u.lastCursor].ID
+			}
 			u.lastCursor, u.cursorSince = u.cursor, time.Now()
+			u.shedFull()
 		}
 		if u.mode != modeGrid && u.cursor < len(u.shots) {
 			if cur := u.shots[u.cursor]; cur.Kind == "photo" &&
@@ -921,7 +1208,7 @@ func (u *ui) frame() bool {
 			u.drawHeader()
 			u.drawStrip()
 		}
-		if u.frameN < u.rescanMsgUntil {
+		if time.Now().Before(u.rescanMsgUntil) {
 			w, h := u.outSize()
 			u.text(u.font, "catalog cache dropped — restart to re-index the card", colAmber, w/2, h/2, true)
 		}
@@ -984,6 +1271,7 @@ func (u *ui) uploadReady() {
 		if err != nil {
 			return false
 		}
+		te.full = d.fullJob
 		u.full.put(id, te) // frees the texture it displaces
 		return true
 	}
@@ -991,6 +1279,7 @@ func (u *ui) uploadReady() {
 	tryUp := func(i int) bool {
 		if check(i) {
 			uploads++
+			u.frameWork = true // more may be waiting behind these
 		}
 		return uploads >= 2
 	}
@@ -1168,46 +1457,17 @@ func (u *ui) drawHeader() {
 	u.text(u.font, fmt.Sprintf("%04d/%04d", u.cursor+1, len(u.shots)), colFG, sc(14), sc(10), false)
 	name := fmt.Sprintf("%s / %s", s.Folder, s.Base)
 	u.text(u.font, name, colFG, w/2, sc(10), true)
-	keep, rej := 0, 0
-	for _, d := range u.decisions {
-		if d == "keep" {
-			keep++
-		} else {
-			rej++
-		}
-	}
+	keep, rej := u.keepN, u.rejectN
 	u.text(u.font, fmt.Sprintf("K %d   X %d   · %d", keep, rej, len(u.shots)-keep-rej), colDim, w-sc(260), sc(10), false)
-	if states, have := u.app.ThumbProgress(); states != "" {
-		total, healing := 0, 0
-		for _, c := range states {
-			if c != '-' {
-				total++
-			}
-			if c == '2' {
-				healing++
-			}
+	if u.thumbHave < u.thumbTotal {
+		label := fmt.Sprintf("TH %d/%d", u.thumbHave, u.thumbTotal)
+		if u.thumbHealing > 0 {
+			label += fmt.Sprintf(" · %d healing", u.thumbHealing)
 		}
-		if have < total {
-			label := fmt.Sprintf("TH %d/%d", have, total)
-			if healing > 0 {
-				label += fmt.Sprintf(" · %d healing", healing)
-			}
-			u.text(u.fontSm, label, colDim, w-sc(470), sc(12), false)
-		}
+		u.text(u.fontSm, label, colDim, w-sc(470), sc(12), false)
 	}
-	if u.orients != "" {
-		mdTotal, mdKnown := 0, 0
-		for _, c := range u.orients {
-			if c != '-' {
-				mdTotal++
-			}
-			if c != '-' && c != '0' {
-				mdKnown++
-			}
-		}
-		if mdKnown < mdTotal {
-			u.text(u.fontSm, fmt.Sprintf("MD %d/%d", mdKnown, mdTotal), colDim, w-sc(640), sc(12), false)
-		}
+	if u.mdKnown < u.mdTotal {
+		u.text(u.fontSm, fmt.Sprintf("MD %d/%d", u.mdKnown, u.mdTotal), colDim, w-sc(640), sc(12), false)
 	}
 	if u.camBulkSick || u.camPartSick {
 		// Camera breaker: blink so a wedged link is unmissable mid-cull.
@@ -1215,7 +1475,7 @@ func (u *ui) drawHeader() {
 		if !u.camBulkSick {
 			label = "CAMERA PARTIAL-READS SICK · POWER-CYCLE"
 		}
-		if u.frameN/30%2 == 0 {
+		if blinkOn() {
 			u.text(u.fontSm, label, colReject, w-sc(870), sc(12), false)
 		}
 	}
@@ -1277,6 +1537,75 @@ func (u *ui) drawStrip() {
 		}
 	}
 	u.text(u.fontSm, "A/D ←→ nav   W/K keep   S/X reject   E/C clear   ⇧C clear all keeps   U undo   G next   T grid   I import   F peaking   L video   Z 1:1   Space pause   ,/. seek   ⌘, settings   Ctrl+Q quit", colDim, w/2, h-sc(16), true)
+}
+
+// countSnapshots derives the header's progress counters from the snapshots
+// just taken — over the whole card, so twice a second rather than per frame.
+func (u *ui) countSnapshots() {
+	states, have := u.app.ThumbProgress()
+	u.thumbHave, u.thumbTotal, u.thumbHealing = have, 0, 0
+	for i := 0; i < len(states); i++ {
+		if states[i] != '-' {
+			u.thumbTotal++
+		}
+		if states[i] == '2' {
+			u.thumbHealing++
+		}
+	}
+	u.mdKnown, u.mdTotal = 0, 0
+	for i := 0; i < len(u.orients); i++ {
+		if c := u.orients[i]; c != '-' {
+			u.mdTotal++
+			if c != '0' {
+				u.mdKnown++
+			}
+		}
+	}
+}
+
+// countDecisions recounts keeps and rejects after u.decisions changes.
+// editedDecisions notes a local change to u.decisions: recount, and take the
+// engine's whole map at the next refresh.
+func (u *ui) editedDecisions() {
+	u.decisionsDirty = true
+	u.decisionsRev = ""
+}
+
+func (u *ui) countDecisions() {
+	u.keepN, u.rejectN = 0, 0
+	for _, d := range u.decisions {
+		if d == "keep" {
+			u.keepN++
+		} else {
+			u.rejectN++
+		}
+	}
+	u.decisionsDirty = false
+}
+
+// blinkOn is the phase of the half-second blink alerts use. Clock-driven: a
+// frame counter blinks at whatever rate frames happen to be drawn.
+func blinkOn() bool { return time.Now().UnixMilli()/500%2 == 0 }
+
+// shedFull lets go of the native-size frames the cursor has moved away from,
+// decoded and uploaded alike. A settled-on 26 MP frame is decoded and uploaded
+// at every pixel (~104 MB each side) so zooming is instant, and both caches
+// kept each one until the window or LRU order reached it: 8 GB footprint after
+// browsing thirty shots, 1.4 GB of it textures, for frames drawn at a quarter
+// of that resolution if at all. The shot being looked at and the one just left
+// keep theirs, so flicking back to compare stays instant; any other gets its
+// stage-sized frame back from the decode window.
+func (u *ui) shedFull() {
+	cur := ""
+	if u.cursor >= 0 && u.cursor < len(u.shots) {
+		cur = u.shots[u.cursor].ID
+	}
+	u.pool.KeepFull(cur, u.prevShot)
+	for id, te := range u.full.m {
+		if te.full && id != cur && id != u.prevShot {
+			u.full.drop(id)
+		}
+	}
 }
 
 func coverSrc(tw, th, dw, dh int32) sdl.Rect {
@@ -1347,6 +1676,7 @@ func (u *ui) thumbTex(id, path string, orient int) *texEntry {
 	if t, bad := u.thumbBad[id]; bad && time.Since(t) < 30*time.Second {
 		return nil // corrupt on disk; recheck occasionally (sweep may replace it)
 	}
+	u.frameWork = true
 	img, err := turbo.DecodeFile(path)
 	if err != nil {
 		if u.thumbBad == nil {
@@ -1582,7 +1912,7 @@ func (u *ui) handleEvent(ev sdl.Event) bool {
 			if e.Keysym.Mod&sdl.KMOD_CTRL != 0 {
 				// Ctrl+R: drop the catalog cache; re-index on next launch.
 				if u.app.Rescan() {
-					u.rescanMsgUntil = u.frameN + 240
+					u.rescanMsgUntil = time.Now().Add(4 * time.Second)
 				}
 				break
 			}
@@ -1750,6 +2080,7 @@ func (u *ui) decide(d string) {
 	} else {
 		u.decisions[s.ID] = d
 	}
+	u.editedDecisions()
 	go u.app.SetDecision(s.ID, d)
 	if d != "" {
 		u.nav(u.cursor + 1)
@@ -1772,6 +2103,7 @@ func (u *ui) undoLast() {
 	} else {
 		u.decisions[id] = last.prev
 	}
+	u.editedDecisions()
 	go u.app.SetDecision(id, last.prev)
 	u.nav(last.idx)
 }

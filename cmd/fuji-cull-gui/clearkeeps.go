@@ -82,6 +82,7 @@ func (u *ui) clearKeepsKey(e *sdl.KeyboardEvent) bool {
 		return true
 	}
 	u.decisions = u.app.Decisions()
+	u.editedDecisions()
 	u.undo = append(u.undo, undoEntry{batch: ids})
 	u.note(fmt.Sprintf("cleared %d keeps — U to undo", len(ids)))
 	return true
@@ -95,12 +96,13 @@ func (u *ui) undoClear(ids []string) {
 		return
 	}
 	u.decisions = u.app.Decisions()
+	u.editedDecisions()
 	u.note(fmt.Sprintf("restored %d keeps", len(ids)))
 }
 
 // note shows a one-line message for a few seconds.
 func (u *ui) note(msg string) {
-	u.noteMsg, u.noteUntil = msg, u.frameN+240
+	u.noteMsg, u.noteUntil = msg, time.Now().Add(4*time.Second)
 }
 
 // drawNotes draws the armed confirmation, or failing that the latest note, on a
@@ -110,7 +112,7 @@ func (u *ui) drawNotes() {
 	switch {
 	case u.clearArmed():
 		msg, c = u.clearArmedMsg, colReject
-	case u.frameN < u.noteUntil:
+	case time.Now().Before(u.noteUntil):
 		msg = u.noteMsg
 	default:
 		return
