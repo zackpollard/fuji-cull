@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.12.0](https://github.com/zackpollard/fuji-cull/compare/v1.11.1...v1.12.0) (2026-12-17)
+
+
+### Features
+
+* **ios:** keep the screen awake while an import runs ([ff986b4](https://github.com/zackpollard/fuji-cull/commit/ff986b442040e170e53e0559501d973b3c870918))
+
+
+### Bug Fixes
+
+* **ios:** stop the viewer controls covering the photo ([d98e2ce](https://github.com/zackpollard/fuji-cull/commit/d98e2ce7bfa8af8f22744888dafd7b60e04c2e22))
+
 ## [1.11.1](https://github.com/zackpollard/fuji-cull/compare/v1.11.0...v1.11.1) (2026-12-17)
 
 
