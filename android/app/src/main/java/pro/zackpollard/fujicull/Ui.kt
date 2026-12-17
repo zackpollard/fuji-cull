@@ -67,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
@@ -1345,7 +1346,11 @@ private fun ZoomableImage(
     }
 
     Box(
+        // Clipped to the page: zoom is shared by every composed page, and an
+        // unclipped neighbour scaled 3x drew over the page being looked at
+        // (and over the top bar), so zooming showed the wrong photo.
         Modifier.fillMaxSize()
+            .clipToBounds()
             .onSizeChanged { box = it }
             .pointerInput(shot.id) {
                 awaitEachGesture {
