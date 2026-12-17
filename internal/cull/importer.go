@@ -2,6 +2,7 @@ package cull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -518,7 +519,7 @@ func (im *Importer) copyPhase(app *App, dest string, keepers []keeperFile, total
 		toPull = append(toPull, pullItem{
 			it: fetchItem{
 				CameraDir: k.shot.CameraDir, Name: name,
-				ObjectID: k.shot.ObjectIDs[k.ext], Dest: target + ".tmp",
+				ObjectID: k.shot.ObjectID(k.ext), Dest: target + ".tmp",
 			},
 			size: wantSize, kind: kind, idx: i,
 		})
@@ -539,6 +540,28 @@ func (im *Importer) copyPhase(app *App, dest string, keepers []keeperFile, total
 		importChunk      = 24
 		importChunkBytes = 512 << 20
 	)
+	// Re-read every handle before trusting any. This pull checks a landed
+	// file's size and media type but not its name, so a handle the camera has
+	// renumbered onto a file matching both — uncompressed RAFs all share one
+	// size — would be imported, and uploaded, as the wrong frame. One card-wide
+	// listing (~0.5 s) rules it out.
+	var gone []pullItem
+	if len(toPull) > 0 {
+		if _, err := app.prefetch.RefreshHandles("import"); err == nil || errors.Is(err, errRefreshedRecently) {
+			kept := toPull[:0]
+			for _, c := range toPull {
+				k := keepers[c.idx]
+				if c.it.ObjectID = k.shot.ObjectID(k.ext); c.it.ObjectID == "" {
+					gone = append(gone, c)
+					continue
+				}
+				kept = append(kept, c)
+			}
+			toPull = kept
+		} else if !errors.Is(err, errNoRelist) {
+			log.Printf("import: could not re-read the card's handles (%v) — pulling with the ones read at launch", err)
+		}
+	}
 	if len(toPull) > 0 {
 		log.Printf("import: pulling %d files from camera (%d satisfied locally)", len(toPull), done)
 	}
@@ -640,6 +663,10 @@ func (im *Importer) copyPhase(app *App, dest string, keepers []keeperFile, total
 	if len(pending) > 0 {
 		return nil, fmt.Errorf("camera pull: %d files failed after 3 attempts (first: %s/%s) — everything else is copied; run import again to resume",
 			len(pending), pending[0].it.CameraDir, pending[0].it.Name)
+	}
+	if len(gone) > 0 {
+		return nil, fmt.Errorf("camera pull: %d kept files are no longer on the camera (first: %s/%s) — deleted or replaced in camera since fuji-cull started; everything else is copied",
+			len(gone), gone[0].it.CameraDir, gone[0].it.Name)
 	}
 	noteCamera(true)
 	return files, nil

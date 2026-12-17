@@ -1,6 +1,7 @@
 package cull
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -96,7 +97,7 @@ func (p *Prefetcher) CanStream(s *photo.Shot, ext string) bool {
 	p.mu.Lock()
 	sick := p.partSick
 	p.mu.Unlock()
-	return !sick && s.ObjectIDs[ext] != "" && s.Sizes[ext] > 0
+	return !sick && s.ObjectID(ext) != "" && s.Sizes[ext] > 0
 }
 
 // StreamReader returns a ReadSeeker over the video's bytes on camera,
@@ -112,11 +113,24 @@ func (p *Prefetcher) StreamReader(s *photo.Shot, ext string) (io.ReadSeeker, err
 }
 
 // ensureStreamLocked opens (or re-targets) the serve-parts session and
-// validates the head chunk, tripping the partial-read breaker on garbage.
+// validates the head chunk, tripping the partial-read breaker on garbage. A
+// handle that turns out to name another file gets the card's handles re-read
+// and one more try, so the video plays rather than whatever took its number.
 func (p *Prefetcher) ensureStreamLocked(s *photo.Shot, ext string) error {
 	if st := p.stream; st != nil && st.shotID == s.ID {
 		return nil
 	}
+	err := p.openStreamLocked(s, ext)
+	if !errors.Is(err, errStaleHandle) {
+		return err
+	}
+	if _, rerr := p.refreshHandlesLocked("video " + s.ID); rerr != nil && !errors.Is(rerr, errRefreshedRecently) {
+		return fmt.Errorf("%w; re-reading the card's handles failed: %v", err, rerr)
+	}
+	return p.openStreamLocked(s, ext)
+}
+
+func (p *Prefetcher) openStreamLocked(s *photo.Shot, ext string) error {
 	p.closeStreamLocked()
 	if !p.CanStream(s, ext) {
 		return fmt.Errorf("camera streaming unavailable")
@@ -136,7 +150,7 @@ func (p *Prefetcher) ensureStreamLocked(s *photo.Shot, ext string) error {
 		src = cameraStreamSource{p.camera}
 	}
 	st := &streamState{
-		srv: src, shotID: s.ID, objID: s.ObjectIDs[ext],
+		srv: src, shotID: s.ID, objID: s.ObjectID(ext),
 		size: streamSize(s, ext), last: time.Now(),
 		chunks: map[int64][]byte{}, inflight: map[int64]chan struct{}{},
 	}
@@ -145,6 +159,17 @@ func (p *Prefetcher) ensureStreamLocked(s *photo.Shot, ext string) error {
 	if err != nil {
 		p.closeStreamLocked()
 		return err
+	}
+	// Ask what the handle is before trusting what it returned. The content
+	// check below cannot tell: a HEIF opens with "ftyp" just like a MOV, so a
+	// renumbered handle streamed a still photo as the video, which showed one
+	// frame and stalled. One round trip on the session already open.
+	if srv, ok := src.(*mtppart.Server); ok {
+		if name, nerr := srv.NameOf(st.objID); nerr == nil && name != "" && !photo.SameFile(name, s.Files[ext]) {
+			p.closeStreamLocked()
+			log.Printf("stream: %s: handle %s is %q on the camera — the camera has renumbered its files", s.ID, st.objID, name)
+			return fmt.Errorf("%w: handle %s is %s on the camera, not %s", errStaleHandle, st.objID, name, s.Files[ext])
+		}
 	}
 	if len(head) < 8 || string(head[4:8]) != "ftyp" {
 		p.closeStreamLocked()

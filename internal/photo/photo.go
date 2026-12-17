@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 var (
@@ -64,7 +65,42 @@ type Shot struct {
 	Kind      string            // "photo" | "video"
 	Files     map[string]string // upper-case ext (without dot) -> filename, e.g. "JPG" -> "DSCF0001.JPG"
 	Sizes     map[string]int64  // upper-case ext -> size in bytes
-	ObjectIDs map[string]string // upper-case ext -> MTP object ID (cli backend; enables get-id)
+	ObjectIDs map[string]string // upper-case ext -> MTP object ID (cli backend; enables get-id). Read via ObjectID: it can change under a live catalog
+}
+
+// handleMu guards every Shot's ObjectIDs. Handles are the one part of a shot
+// that moves under a running catalog: the camera renumbers its objects as files
+// come and go (frames shot with the cable out shifted 40 handles on one card),
+// and the engine re-reads them in place rather than go on reading one file's
+// bytes under another's name. Everything else on a Shot is fixed once built.
+var handleMu sync.RWMutex
+
+// ObjectID is the camera's current handle for one of the shot's files, or ""
+// when there is none.
+func (s *Shot) ObjectID(ext string) string {
+	handleMu.RLock()
+	defer handleMu.RUnlock()
+	return s.ObjectIDs[ext]
+}
+
+// RebindHandles runs fn with every shot's ObjectIDs writable.
+func RebindHandles(fn func()) {
+	handleMu.Lock()
+	defer handleMu.Unlock()
+	fn()
+}
+
+// SameFile reports whether two camera filenames name the same file. Exact,
+// except that HEIF goes by two spellings: `ls` says "DSCF0001.HIF" where the
+// bulk listing says "DSCF0001.HEIC" for the very same object, so a name taken
+// from one source must not be judged a different file by the other.
+func SameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ba, ea, oka := SplitMedia(a)
+	bb, eb, okb := SplitMedia(b)
+	return oka && okb && ba == bb && IsHEIF(ea) && IsHEIF(eb)
 }
 
 // DisplayExt returns the extension of the file used for on-screen preview.

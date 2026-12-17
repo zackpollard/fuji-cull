@@ -55,6 +55,14 @@ type Prefetcher struct {
 
 	stream   *streamState // live camera video stream (owns the MTP claim)
 	streamMu sync.Mutex
+	// lastHandleRefresh rate-limits re-reading the card's handles (guarded
+	// by streamMu, which every refresh holds); handleRefreshQueued (p.mu)
+	// collapses the asynchronous requests a bad batch fires into one.
+	lastHandleRefresh   time.Time
+	handleRefreshQueued bool
+
+	// thumbPaths: shot ID -> ThumbPath, built at construction, read-only after.
+	thumbPaths map[string]string
 
 	// Background thumbnail sweep: runs only when the camera link is otherwise
 	// idle, and is killed the moment interactive work arrives.
@@ -109,7 +117,8 @@ type Prefetcher struct {
 
 	onReady func(*photo.Shot) // optional hook: a verbatim file just landed
 	// onStaleHandles fires when the camera is proven to have rebound its
-	// object handles, so the catalog cache can be dropped and re-read.
+	// object handles and the backend cannot re-read them in place (see
+	// staleHandles), so the catalog cache can be dropped for the next start.
 	onStaleHandles func()
 }
 
@@ -708,7 +717,7 @@ func (p *Prefetcher) VideoHead(s *photo.Shot, ext string) ([]byte, error) {
 		}
 		return buf[:n], nil
 	}
-	if !p.partsOK() || s.ObjectIDs[ext] == "" {
+	if !p.partsOK() || s.ObjectID(ext) == "" {
 		return nil, fmt.Errorf("video head unavailable")
 	}
 	p.streamMu.Lock()
@@ -724,11 +733,16 @@ func (p *Prefetcher) VideoHead(s *photo.Shot, ext string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	data, err := p.partsReadAt(ctx, s.ObjectIDs[ext], 0, 8<<20)
+	data, err := p.partsReadAt(ctx, s.ObjectID(ext), 0, 8<<20)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) < 8 || string(data[4:8]) != "ftyp" {
+		// A real JPEG where the clip should be is a renumbered handle, not
+		// stale buffers; the camera says which before anything is tripped.
+		if p.checkHandleRebound(s, ext) {
+			return nil, fmt.Errorf("%w: re-reading the card's handles", errStaleHandle)
+		}
 		p.mu.Lock()
 		p.markPartSickLocked()
 		p.mu.Unlock()
@@ -1289,7 +1303,7 @@ func (p *Prefetcher) pickVideoPosterBatchLocked(n int) []*photo.Shot {
 	}
 	needs := func(s *photo.Shot) bool {
 		return s.Kind == "video" && p.thumbs[s.ID] == thumbMissing &&
-			p.thumbStalls[s.ID] < 2 && s.ObjectIDs[s.DisplayExt()] != ""
+			p.thumbStalls[s.ID] < 2 && s.ObjectID(s.DisplayExt()) != ""
 	}
 	origin := p.thumbOriginLocked()
 	var batch []*photo.Shot
@@ -1321,7 +1335,7 @@ func (p *Prefetcher) fetchVideoPosterBatch(ctx context.Context, batch []*photo.S
 	reqs := make([]mtppart.PartReq, len(batch))
 	for i, s := range batch {
 		reqs[i] = mtppart.PartReq{
-			ObjectID: s.ObjectIDs[s.DisplayExt()],
+			ObjectID: s.ObjectID(s.DisplayExt()),
 			Offset:   0,
 			Size:     8 << 20,
 			Dest:     filepath.Join(tmp, s.SafeID()+".mov"),
@@ -1499,7 +1513,7 @@ func (p *Prefetcher) markPartSickLocked() {
 func (p *Prefetcher) probePartialReads() {
 	var target *photo.Shot
 	for _, s := range p.cat.Shots {
-		if s.Kind == "photo" && s.ObjectIDs[s.DisplayExt()] != "" {
+		if s.Kind == "photo" && s.ObjectID(s.DisplayExt()) != "" {
 			target = s
 			break
 		}
@@ -1508,7 +1522,7 @@ func (p *Prefetcher) probePartialReads() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	head, err := p.partsReadAt(ctx, target.ObjectIDs[target.DisplayExt()], 0, 64<<10)
+	head, err := p.partsReadAt(ctx, target.ObjectID(target.DisplayExt()), 0, 64<<10)
 	cancel()
 	if err != nil {
 		return // transport error (camera absent?) — next probe shortly
@@ -1905,7 +1919,7 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 		expect[i] = s.Sizes[srcExt]
 		items = append(items, fetchItem{
 			CameraDir: s.CameraDir, Name: s.Files[srcExt],
-			ObjectID: s.ObjectIDs[srcExt], Dest: tmps[i],
+			ObjectID: s.ObjectID(srcExt), Dest: tmps[i],
 		})
 		sizes = append(sizes, expect[i])
 	}
@@ -1956,12 +1970,44 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 		fetchDone <- err
 	}()
 
+	// rebound: some failure in this batch is explained by the camera having
+	// renumbered its files, so it says nothing about the link's health.
+	rebound := false
 	promote := func(i int) {
 		p.mu.Lock()
 		p.emptyBatches = 0 // the camera answered; the streak is broken
 		p.mu.Unlock()
+		// Is it the right FILE? With a live session the camera can be asked
+		// outright for one round trip, so every promoted file is checked by
+		// name — and before the content check, because a renumbered handle
+		// hands back some other real file, which fails that check for a
+		// different reason (a MOV where a JPEG was asked for) and would be
+		// blamed on stale buffers. The EXIF timestamp is the fallback where no
+		// session exists (one-shot pulls, iOS).
+		named := false
+		if name, ok := p.handleNameViaSession(targets[i].ObjectID(srcExtOf(targets[i]))); ok {
+			named = true
+			if want := targets[i].Files[srcExtOf(targets[i])]; want != "" && !photo.SameFile(name, want) {
+				log.Printf("prefetch: %s: handle names %q, not %q — discarding and re-reading the card's handles",
+					targets[i].ID, name, want)
+				os.Remove(tmps[i])
+				p.setState(targets[i].ID, "failed", "handle pointed at a different file — re-reading the card's handles")
+				finished[i] = true
+				rebound = true
+				p.staleHandles("handle " + targets[i].ID)
+				return
+			}
+		}
 		if !mediaValid(tmps[i], kinds[i]) {
 			os.Remove(tmps[i])
+			// Without a session nothing has asked the camera yet; do it now,
+			// before calling the camera sick for handing over a real file.
+			if !named && p.checkHandleRebound(targets[i], srcExtOf(targets[i])) {
+				p.setState(targets[i].ID, "failed", "handle pointed at a different file — re-reading the card's handles")
+				finished[i] = true
+				rebound = true
+				return
+			}
 			log.Printf("prefetch: %s: transfer content is not %s — camera bulk reads are replaying stale buffers; POWER-CYCLE the camera (automated pulls paused, navigation still probes)",
 				targets[i].ID, kinds[i])
 			p.mu.Lock()
@@ -1972,28 +2018,13 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 			fcancel() // the rest of the batch is garbage too; don't pull ~290 MB of it
 			return
 		}
-		// Right size, right media type — but is it the right FILE? With a live
-		// session the camera can be asked outright for one round trip, so
-		// every promoted file is checked by name; the EXIF timestamp is the
-		// fallback where no session exists (one-shot pulls, iOS).
-		if name, ok := p.handleNameViaSession(targets[i].ObjectIDs[srcExtOf(targets[i])]); ok {
-			if want := targets[i].Files[srcExtOf(targets[i])]; want != "" && name != want {
-				log.Printf("prefetch: %s: handle names %q, not %q — discarding and re-reading the catalog",
-					targets[i].ID, name, want)
-				os.Remove(tmps[i])
-				p.setState(targets[i].ID, "failed", "handle pointed at a different file — catalog re-read scheduled")
-				finished[i] = true
-				if p.onStaleHandles != nil {
-					p.onStaleHandles()
-				}
-				return
-			}
-		} else if p.identitySuspect(targets[i], tmps[i]) {
+		if !named && p.identitySuspect(targets[i], tmps[i]) {
 			if p.checkHandleRebound(targets[i], srcExtOf(targets[i])) {
 				log.Printf("prefetch: %s: downloaded bytes are a different photo than the catalog expected — discarding", targets[i].ID)
 				os.Remove(tmps[i])
-				p.setState(targets[i].ID, "failed", "handle pointed at a different file — catalog re-read scheduled")
+				p.setState(targets[i].ID, "failed", "handle pointed at a different file — re-reading the card's handles")
 				finished[i] = true
+				rebound = true
 				return
 			}
 		}
@@ -2037,11 +2068,19 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 				if finished[i] {
 					continue
 				}
-				if st, err := os.Stat(tmps[i]); err == nil && st.Size() > 0 &&
-					(expect[i] == 0 || st.Size() == expect[i]) {
+				var got int64 = -1
+				if st, err := os.Stat(tmps[i]); err == nil {
+					got = st.Size()
+				}
+				if got > 0 && (expect[i] == 0 || got == expect[i]) {
 					promote(i)
 					continue
 				}
+				// Measured above, before the remove: the incomplete-pull check
+				// below used to stat the file after deleting it, so it never
+				// ran — and a renumbered handle, which lands as a short pull of
+				// some other file, was reported as "no data" and tripped the
+				// camera-sick breaker instead.
 				os.Remove(tmps[i])
 				if canceled {
 					// Preempted by a demand, not a failure: immediately
@@ -2053,21 +2092,25 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 					continue
 				}
 				msg := "pull produced no data for " + s.ID
-				if st, serr := os.Stat(tmps[i]); serr == nil && st.Size() > 0 {
-					msg = fmt.Sprintf("incomplete pull for %s: %d of %d bytes", s.ID, st.Size(), expect[i])
+				if fetchErr != nil {
+					msg = fetchErr.Error()
+				}
+				if got > 0 {
+					msg = fmt.Sprintf("incomplete pull for %s: %d of %d bytes", s.ID, got, expect[i])
 					// A pull that lands short is the only cheap hint that the
 					// handle we asked for is no longer the file we think it
 					// is. Ask the camera outright: if the handle now names a
 					// different file, every cached binding is suspect, and
 					// carrying on would keep serving the WRONG photo under
 					// the right name — the size check is the only thing
-					// standing between that and a wrong upload.
-					if p.checkHandleRebound(s, srcExtOf(s)) {
-						msg += " — camera has rebound its object handles; re-reading the catalog"
+					// standing between that and a wrong upload. One answer
+					// covers the batch: a refresh re-reads every handle.
+					if !rebound && p.checkHandleRebound(s, srcExtOf(s)) {
+						rebound = true
 					}
-				}
-				if fetchErr != nil {
-					msg = fetchErr.Error()
+					if rebound {
+						msg += " — the camera has renumbered its files; re-reading the card's handles"
+					}
 				}
 				if failLogged == 0 {
 					log.Printf("prefetch: %s: %s", s.ID, msg)
@@ -2084,8 +2127,14 @@ func (p *Prefetcher) fetchBatch(targets []*photo.Shot) {
 			// this failure retried forever, hammering a camera that could not
 			// answer and leaving the UI with no idea anything was wrong. Two
 			// consecutive all-empty batches is the signal: one can be a
-			// preemption or a single bad file.
-			if fetchErr == nil && failLogged == len(targets) && failLogged > 0 {
+			// preemption or a single bad file. A batch the camera answered with
+			// other files' bytes is not one of them: the link is fine, the
+			// handles were stale, and the refresh already under way fixes it.
+			if rebound {
+				p.mu.Lock()
+				p.emptyBatches = 0
+				p.mu.Unlock()
+			} else if fetchErr == nil && failLogged == len(targets) && failLogged > 0 {
 				p.mu.Lock()
 				p.emptyBatches++
 				n := p.emptyBatches
@@ -2305,7 +2354,7 @@ func (p *Prefetcher) handleNameViaSession(objID string) (string, bool) {
 // drops the catalog cache so the next start re-reads the card, because every
 // other cached binding is equally suspect.
 func (p *Prefetcher) checkHandleRebound(s *photo.Shot, ext string) bool {
-	objID := s.ObjectIDs[ext]
+	objID := s.ObjectID(ext)
 	want := s.Files[ext]
 	if objID == "" || want == "" {
 		return false
@@ -2322,13 +2371,11 @@ func (p *Prefetcher) checkHandleRebound(s *photo.Shot, ext string) bool {
 		}
 		got = entries[0].Name
 	}
-	if got == want {
+	if photo.SameFile(got, want) {
 		return false
 	}
-	log.Printf("prefetch: handle %s is %q on the camera but %q in the catalog — the card's object handles have been rebound; dropping the catalog cache (restart, or Settings -> full rescan, to re-read it)",
+	log.Printf("prefetch: handle %s is %q on the camera but %q in the catalog — the camera has renumbered its files",
 		objID, got, want)
-	if p.onStaleHandles != nil {
-		p.onStaleHandles()
-	}
+	p.staleHandles("handle " + s.ID)
 	return true
 }

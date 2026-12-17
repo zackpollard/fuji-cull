@@ -195,7 +195,7 @@ func (p *Prefetcher) pickOrientBatchLocked(n int) []*photo.Shot {
 		return nil
 	}
 	needs := func(s *photo.Shot) bool {
-		if s.Kind != "photo" || s.ObjectIDs[s.DisplayExt()] == "" {
+		if s.Kind != "photo" || s.ObjectID(s.DisplayExt()) == "" {
 			return false
 		}
 		if _, known := p.orient[s.ID]; !known {
@@ -248,7 +248,7 @@ func (p *Prefetcher) fetchOrientBatch(ctx context.Context, batch []*photo.Shot) 
 			size = heifMetaHeadSize // its EXIF is an item in the meta box
 		}
 		reqs[i] = mtppart.PartReq{
-			ObjectID: s.ObjectIDs[s.DisplayExt()],
+			ObjectID: s.ObjectID(s.DisplayExt()),
 			Offset:   0,
 			Size:     size,
 			Dest:     filepath.Join(tmp, s.SafeID()+".bin"),
@@ -418,7 +418,7 @@ func (p *Prefetcher) pickHealBatchLocked(n int) []*photo.Shot {
 	}
 	needs := func(s *photo.Shot) bool {
 		return s.Kind == "photo" && p.thumbs[s.ID] != thumbHave &&
-			!p.healTried[s.ID] && s.ObjectIDs[s.DisplayExt()] != ""
+			!p.healTried[s.ID] && s.ObjectID(s.DisplayExt()) != ""
 	}
 	origin := p.thumbOriginLocked()
 	var batch []*photo.Shot
@@ -448,7 +448,7 @@ func (p *Prefetcher) fetchHealBatch(ctx context.Context, batch []*photo.Shot) {
 	reqs := make([]mtppart.PartReq, len(batch))
 	for i, s := range batch {
 		reqs[i] = mtppart.PartReq{
-			ObjectID: s.ObjectIDs[s.DisplayExt()],
+			ObjectID: s.ObjectID(s.DisplayExt()),
 			Offset:   0,
 			Size:     healHeadSize,
 			Dest:     filepath.Join(tmp, s.SafeID()+".bin"),
