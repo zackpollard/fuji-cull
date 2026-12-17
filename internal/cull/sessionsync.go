@@ -31,6 +31,20 @@ func (s *Session) Outbox() []synccore.DecisionRow {
 	return out
 }
 
+// OutboxLen counts unacked records — Outbox without building the rows, for
+// the status poll that only shows the number.
+func (s *Session) OutboxLen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.data.Records {
+		if r.SV == 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // OutboxResume returns this device's resume point if it is unacked, else nil.
 func (s *Session) OutboxResume() *synccore.ResumeRow {
 	s.mu.Lock()

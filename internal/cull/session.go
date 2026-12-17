@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -44,6 +45,15 @@ type Session struct {
 	dirty     bool     // snapshot is behind the in-memory data
 	stop      chan struct{}
 	closeOnce sync.Once
+
+	// rev advances whenever the decisions projection or the imported markers
+	// change, so a poller can tell that what it derived from them is still
+	// current without copying either map — every client polls status about
+	// once a second, and on a 20,000-shot card the decisions alone are a few
+	// hundred KB of JSON. boot keeps a token from an earlier Session (an
+	// engine restart) from ever matching this one's.
+	rev  uint64
+	boot string
 }
 
 // The session file is the only durable record of a cull: sync records double as
@@ -224,6 +234,7 @@ func loadSession(path string) (*Session, error) {
 		path: path,
 		data: sessionData{Decisions: map[string]string{}},
 		stop: make(chan struct{}),
+		boot: strconv.FormatInt(time.Now().UnixNano(), 36),
 	}
 	raw, err := os.ReadFile(path)
 	switch {
@@ -371,6 +382,7 @@ func (s *Session) reprojectLocked() {
 		}
 	}
 	s.data.Decisions = next
+	s.rev++
 }
 
 func (s *Session) saveLocked() error {
@@ -495,6 +507,7 @@ func (s *Session) SetOnDirty(f func()) {
 // local shot sharing the canonical key (actedID is the fallback used before the
 // catalog resolver is installed).
 func (s *Session) projectLocked(ck string, r record, actedID string) {
+	s.rev++
 	for _, lid := range s.legacyIDsForLocked(ck, actedID) {
 		if r.Del {
 			delete(s.data.Decisions, lid)
@@ -548,6 +561,33 @@ func (s *Session) Decisions() map[string]string {
 	return out
 }
 
+// Rev is an opaque token that changes whenever Decisions or ImportedKeys would
+// return something different.
+func (s *Session) Rev() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revLocked()
+}
+
+func (s *Session) revLocked() string { return s.boot + "." + strconv.FormatUint(s.rev, 36) }
+
+// DecisionsSince returns a copy of the decisions map and the revision it is
+// current as of — or a nil map when have is already that revision, so a poll
+// whose client holds the current map skips copying and re-sending it.
+func (s *Session) DecisionsSince(have string) (map[string]string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rev := s.revLocked()
+	if have == rev {
+		return nil, rev
+	}
+	out := make(map[string]string, len(s.data.Decisions))
+	for k, v := range s.data.Decisions {
+		out[k] = v
+	}
+	return out, rev
+}
+
 // DeviceID returns this install's stable sync id.
 func (s *Session) DeviceID() string {
 	s.mu.Lock()
@@ -585,6 +625,7 @@ func (s *Session) MarkImported(keys []string, when time.Time) error {
 			s.data.Imported[k] = stamp
 		}
 	}
+	s.rev++
 	return s.saveLocked()
 }
 
@@ -609,5 +650,6 @@ func (s *Session) ClearImported() (int, error) {
 		return 0, nil
 	}
 	s.data.Imported = nil
+	s.rev++
 	return n, s.saveLocked()
 }

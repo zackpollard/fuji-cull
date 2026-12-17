@@ -48,6 +48,31 @@ type App struct {
 	// spend its whole life on the slower path with nothing saying so.
 	indexPath string
 	sync      *syncer
+
+	derived derivedCache
+}
+
+// derivedCache holds what every status poll works out from the decisions and
+// the imported markers — the counts and the import queue, each a walk of the
+// whole catalog over a copy of the decisions — for as long as the session
+// revision they were worked out at is current.
+type derivedCache struct {
+	mu      sync.Mutex
+	rev     string
+	counts  map[string]int // shared with callers: read-only
+	pending [2]*[2]int     // [includeDone] -> {shots, skipped}
+}
+
+// derivedAt returns the cache, emptied first if the session has moved on since
+// it was filled. The revision is read before anything is computed from the
+// session, so an entry can only ever be newer than the revision it sits under
+// (and is redone at the next change), never older. Caller holds d.mu.
+func (a *App) derivedAt() *derivedCache {
+	d := &a.derived
+	if rev := a.session.Rev(); rev != d.rev {
+		d.rev, d.counts, d.pending = rev, nil, [2]*[2]int{}
+	}
+	return d
 }
 
 // syncTarget returns the current session + sync slug under the lock. The session
@@ -75,7 +100,7 @@ func (a *App) syncInfo() map[string]any {
 		"error":    st.lastErr,
 	}
 	if sess != nil {
-		info["pending"] = len(sess.Outbox())
+		info["pending"] = sess.OutboxLen()
 		_, epoch, _ := sess.SyncMeta()
 		info["epoch"] = epoch
 	}
@@ -147,6 +172,16 @@ type shotDTO struct {
 }
 
 func (a *App) counts() map[string]int {
+	a.derived.mu.Lock()
+	defer a.derived.mu.Unlock()
+	dc := a.derivedAt()
+	if dc.counts == nil {
+		dc.counts = a.countDecisions()
+	}
+	return dc.counts
+}
+
+func (a *App) countDecisions() map[string]int {
 	d := a.session.Decisions()
 	c := map[string]int{"keep": 0, "reject": 0, "undecided": 0}
 	for _, s := range a.catalog.Shots {
@@ -196,6 +231,7 @@ func (a *App) handler() http.Handler {
 		a.mu.RLock()
 		cam, idx := a.camera, a.indexPath
 		a.mu.RUnlock()
+		decisions, rev := a.session.DecisionsSince("")
 		writeJSON(w, map[string]any{
 			"session":     a.sessionName,
 			"camera":      cam,
@@ -206,31 +242,43 @@ func (a *App) handler() http.Handler {
 			"album":       a.album,
 			"cursor":      a.session.Cursor(),
 			"shots":       shots,
-			"decisions":   a.session.Decisions(),
-			"counts":      a.counts(),
-			"import":      a.importer.Status(),
-			"sync":        a.syncInfo(),
+			"decisions":   decisions,
+			// hand back as ?decisionsRev= on /api/status (see there)
+			"decisionsRev": rev,
+			"counts":       a.counts(),
+			"import":       a.importer.Status(),
+			"sync":         a.syncInfo(),
 		})
 	})
 
+	// Polled about once a second by every client. The decisions map is most of
+	// its weight (a few hundred KB on a big card) and rarely changes between
+	// polls, so a client that passes back the decisionsRev it last got only
+	// receives "decisions" when they have changed since. Without the
+	// parameter — older clients — the map comes every time, as it always has.
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		bulkSick, partSick := a.prefetch.LinkSick()
-		writeJSON(w, map[string]any{
-			"cursor":    a.session.Cursor(),
-			"decisions": a.session.Decisions(),
-			"fetch":     a.prefetch.Snapshot(),
-			"counts":    a.counts(),
-			"import":    a.importer.Status(),
-			"sync":      a.syncInfo(),
-			"bulkSick":  bulkSick,
-			"partSick":  partSick,
-			"streaming": a.prefetch.StreamingAvailable() && !a.importer.Status().Running,
-			"posters":   a.prefetch.PostersAvailable(),
+		decisions, rev := a.session.DecisionsSince(r.URL.Query().Get("decisionsRev"))
+		resp := map[string]any{
+			"cursor":       a.session.Cursor(),
+			"decisionsRev": rev,
+			"fetch":        a.prefetch.Snapshot(),
+			"counts":       a.counts(),
+			"import":       a.importer.Status(),
+			"sync":         a.syncInfo(),
+			"bulkSick":     bulkSick,
+			"partSick":     partSick,
+			"streaming":    a.prefetch.StreamingAvailable() && !a.importer.Status().Running,
+			"posters":      a.prefetch.PostersAvailable(),
 			// What an import would actually carry: "keep" is a queue, so a
 			// finished event drops out and clients must be able to say so
 			// rather than promising to send everything again.
 			"pending": a.pendingInfo(),
-		})
+		}
+		if decisions != nil {
+			resp["decisions"] = decisions
+		}
+		writeJSON(w, resp)
 	})
 
 	mux.HandleFunc("GET /api/image", func(w http.ResponseWriter, r *http.Request) {
@@ -398,13 +446,19 @@ func (a *App) handler() http.Handler {
 
 	// Focus scores, separate from /api/thumbs because that one is polled hard
 	// while the thumbnail sweep runs and this map only creeps forward.
+	//
+	// ?scores=0 leaves the raw scores out: a client that only draws the burst
+	// marker needs "best", and the scores are a whole-card map.
 	mux.HandleFunc("GET /api/sharpness", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{
-			"scores": a.prefetch.Sharpness(),
+		resp := map[string]any{
 			// the sharpest frame of each burst — the only focus comparison
 			// that means anything (see BurstBest)
 			"best": a.prefetch.BurstBest(),
-		})
+		}
+		if r.URL.Query().Get("scores") != "0" {
+			resp["scores"] = a.prefetch.Sharpness()
+		}
+		writeJSON(w, resp)
 	})
 
 	mux.HandleFunc("POST /api/thumbhint", func(w http.ResponseWriter, r *http.Request) {

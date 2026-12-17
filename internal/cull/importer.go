@@ -736,7 +736,25 @@ func (a *App) keeperFiles(includeDone bool) (files []keeperFile, skipped int) {
 
 // PendingImport reports how many shots an import would carry, and how many are
 // held back as already imported — so the panel can say so before you start.
+//
+// Every status poll asks, so the answer is kept until a decision or an imported
+// marker changes.
 func (a *App) PendingImport(includeDone bool) (shots, skipped int) {
+	a.derived.mu.Lock()
+	defer a.derived.mu.Unlock()
+	dc := a.derivedAt()
+	i := 0
+	if includeDone {
+		i = 1
+	}
+	if dc.pending[i] == nil {
+		shots, skipped := a.pendingImport(includeDone)
+		dc.pending[i] = &[2]int{shots, skipped}
+	}
+	return dc.pending[i][0], dc.pending[i][1]
+}
+
+func (a *App) pendingImport(includeDone bool) (shots, skipped int) {
 	files, skipped := a.keeperFiles(includeDone)
 	seen := map[string]bool{}
 	for _, f := range files {

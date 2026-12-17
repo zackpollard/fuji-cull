@@ -57,6 +57,12 @@ func (a *App) ShotIndex(id string) int {
 // Decisions returns a copy of the decision map.
 func (a *App) Decisions() map[string]string { return a.session.Decisions() }
 
+// DecisionsSince is Decisions for a poller: nil when have is still the current
+// revision, else a copy and the revision to pass next time.
+func (a *App) DecisionsSince(have string) (map[string]string, string) {
+	return a.session.DecisionsSince(have)
+}
+
 // SetDecision records keep/reject/"" for a shot.
 func (a *App) SetDecision(id, decision string) error { return a.session.SetDecision(id, decision) }
 
