@@ -55,7 +55,7 @@ warning. Every search of the web UI is silently empty without it.
 |---|---|---|
 | `build` | ubuntu | `go vet ./...`, tests |
 | `appimage` | ubuntu | desktop Linux bundle |
-| `macos` | macos-14 | desktop macOS bundle |
+| `macos` | macos-15 | desktop macOS bundle |
 | `ios` | macos-15 | `gomobile bind` + `xcodebuild` — compile only |
 | `android` | ubuntu | Gradle build |
 
