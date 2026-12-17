@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.11.1](https://github.com/zackpollard/fuji-cull/compare/v1.11.0...v1.11.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **android:** zooming showed the neighbouring photo ([39ac7cb](https://github.com/zackpollard/fuji-cull/commit/39ac7cbcf5165de4b9b7cc513b20b7add666e62a))
+* **camera:** follow the camera when it renumbers its files ([b3155f2](https://github.com/zackpollard/fuji-cull/commit/b3155f2ad8b2e3cb4d6542b9b7d3a226014ba2f0))
+* **ios,android:** don't crash the grid when a day comes round twice ([093b52c](https://github.com/zackpollard/fuji-cull/commit/093b52cbeef9136a541afc91e8927d37244ad609))
+
+
+### Performance Improvements
+
+* **android:** stop polling in the background, and zoom one page at a time ([c6a1fcd](https://github.com/zackpollard/fuji-cull/commit/c6a1fcd16453128142b2f19426258509947d17d4))
+* **desktop:** idle at ~3% of a core instead of ~50%, in half the memory ([f20a4db](https://github.com/zackpollard/fuji-cull/commit/f20a4db29492c0cb369cdce330bcccff9d46d06d))
+* **engine:** score sharpness only where it is used ([c0ffbc6](https://github.com/zackpollard/fuji-cull/commit/c0ffbc679f1eb229181caff5354aa322038a2517))
+* **engine:** send the decisions map only when it has changed ([a45a06e](https://github.com/zackpollard/fuji-cull/commit/a45a06e88bd3c2ee73526d341869d44b5b224af2))
+* **engine:** stop waking for nothing, and build thumbnail paths once ([bee145d](https://github.com/zackpollard/fuji-cull/commit/bee145d0d02329f1107c6cdd4b439a414796cb7e))
+* **ios:** decode previews on the device, and do less per change ([8385cf0](https://github.com/zackpollard/fuji-cull/commit/8385cf02da2cd629de569c2cc21b62f395e95822))
+* **web:** idle near 2% of a core, and a fifth of the memory ([7c2aa66](https://github.com/zackpollard/fuji-cull/commit/7c2aa66f7e5d6e8f05d768c2bf7a201a90e3a099))
+
 ## [1.11.0](https://github.com/zackpollard/fuji-cull/compare/v1.10.0...v1.11.0) (2026-12-16)
 
 
