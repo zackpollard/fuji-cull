@@ -124,9 +124,14 @@ func (s *Shot) TotalSize() int64 {
 	return n
 }
 
+// safeIDReplacer is built once: a Replacer compiles its lookup table on first
+// use, and building one per call made that the dominant cost of drawing a
+// strip or grid of thumbnails (SafeID names each one's cache file).
+var safeIDReplacer = strings.NewReplacer("/", "_", " ", "-")
+
 // SafeID converts the shot ID into a filesystem-safe cache filename stem.
 func (s *Shot) SafeID() string {
-	return strings.NewReplacer("/", "_", " ", "-").Replace(s.ID)
+	return safeIDReplacer.Replace(s.ID)
 }
 
 // ShotKind classifies an upper-case extension.

@@ -197,6 +197,10 @@ func newPrefetcher(cat *Catalog, backend Backend, cacheDir string, ahead, behind
 		healTried:   map[string]bool{},
 	}
 	p.cond = sync.NewCond(&p.mu)
+	p.thumbPaths = make(map[string]string, len(cat.Shots))
+	for _, s := range cat.Shots {
+		p.thumbPaths[s.ID] = filepath.Join(p.thumbDir, s.SafeID()+".jpg")
+	}
 
 	if tf, ok := backend.(ThumbFetcher); ok {
 		if err := gphoto.Ensure(); err != nil {
@@ -1581,8 +1585,12 @@ func (p *Prefetcher) bulkSickLocked() bool {
 	return p.bulkSick && time.Since(p.bulkSickAt) < sickProbeInterval
 }
 
-// ThumbPath is the cache location of a shot's timeline thumbnail.
+// ThumbPath is the cache location of a shot's timeline thumbnail. The UIs ask
+// for every cell they draw, every frame, so the paths are built once up front.
 func (p *Prefetcher) ThumbPath(s *photo.Shot) string {
+	if path, ok := p.thumbPaths[s.ID]; ok {
+		return path
+	}
 	return filepath.Join(p.thumbDir, s.SafeID()+".jpg")
 }
 

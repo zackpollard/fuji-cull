@@ -44,6 +44,7 @@ func (p *Prefetcher) localThumbGen() {
 		// normal image pipeline feeds the generator. One at a time, viewport-
 		// steered, capped by per-shot attempts. Paused while bulk reads are
 		// sick — these demands would hammer garbage transfers forever.
+		queuedNew := false
 		if target == nil && !p.bulkSickLocked() {
 			// Pipeline up to 3 demands so image transfer overlaps with
 			// generation; the healing marches outward on its own — browsing
@@ -66,12 +67,20 @@ func (p *Prefetcher) localThumbGen() {
 					delete(p.state, s.ID)
 					p.demand[s.ID] = true
 					queued++
+					queuedNew = true
 				}
 			}
 		}
 		p.mu.Unlock()
 		if target == nil {
-			p.cond.Broadcast()
+			// Wake the fetch loop only for demands it has not seen. This ran
+			// every 400 ms regardless, and each wake re-scans the whole card
+			// for heads, orientations and posters under the lock — the engine's
+			// largest idle cost, for no work at all. The loop's own heartbeat
+			// still catches anything else.
+			if queuedNew {
+				p.cond.Broadcast()
+			}
 			continue
 		}
 		if err := p.generateThumb(target); err != nil {
