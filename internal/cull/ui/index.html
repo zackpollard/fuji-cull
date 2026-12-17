@@ -507,8 +507,22 @@ function notePollOK() {
   }).catch(() => {});
 }
 
+/* Same-value writes are not free: textContent and innerHTML replace their
+   nodes even when the text is identical, and any DOM change costs a rendering
+   update — style, layout, and a visibility test of every lazy thumbnail still
+   waiting to load. Most polls change nothing, so write only what differs. */
+function setText(el, v) { if (el.textContent !== v) el.textContent = v; }
+function setHTML(el, v) { if (el.__html !== v) { el.innerHTML = v; el.__html = v; } }
+function setStyle(el, prop, v) { if (el.style[prop] !== v) el.style[prop] = v; }
+
 let shots = [], decisions = {}, fetchStates = {}, cursor = 0;
 let undoStack = [], importStatus = {}, videoDirect = false, videoStreaming = false;
+/* The status poll carries the decisions map only when it changed since the
+   revision handed back. A local edit makes our copy differ from that revision
+   — and a save that failed would leave it differing for good — so every edit
+   forgets it, and the next poll brings the whole map again. */
+let decisionsRev = "", localEdits = 0;
+function editedDecisions() { localEdits++; decisionsRev = ""; }
 let ticks = [];
 const idIndex = new Map(); // shot ID -> position
 
@@ -597,10 +611,15 @@ async function pump() {
       fit = oc.transferToImageBitmap();
     }
     const t3 = performance.now();
+    const natW = full.width, natH = full.height;
+    // The full frame is ~100 MB and only zooming past fit samples it, so it
+    // goes back only when asked for (see wantFull); the fit is what draws.
+    const keep = job.keepFull ? full : null;
+    if (!keep) full.close();
     self.postMessage({
-      id: job.id, full, fit,
+      id: job.id, full: keep, fit, natW, natH,
       timing: { fetch: Math.round(t1 - t0), decode: Math.round(t2 - t1), fit: Math.round(t3 - t2) },
-    }, [full, fit]);
+    }, keep ? [keep, fit] : [fit]);
   } catch (err) {
     self.postMessage({ id: job.id, error: String(err) });
   }
@@ -614,10 +633,18 @@ const workerQueue = []; // ids waiting to be sent, priority order
 
 imgWorker.onmessage = (ev) => {
   workerInflight--;
-  const { id, full, fit, error } = ev.data;
+  const { id, full, fit, natW, natH, error } = ev.data;
   if (ev.data.timing) perfStats.jobs.push(ev.data.timing);
   const e = pool.get(id);
-  if (!e || e.status === "ready") {
+  if (e && e.status === "ready" && e.upgrade === "loading") {
+    // a full frame decoded for a shot already on hand at fit size
+    e.upgrade = "";
+    if (fit) fit.close();
+    if (full && e.wantFull && !e.full) {
+      e.full = full;
+      if (viewer.fitBm === e.fitBm) { viewer.full = full; scheduleDraw(); }
+    } else if (full) full.close();
+  } else if (!e || e.status === "ready") {
     if (full) full.close();
     if (fit) fit.close();
   } else if (error) {
@@ -626,11 +653,15 @@ imgWorker.onmessage = (ev) => {
     // Don't cache the failure: forget the entry so navigation/preload retries.
     setTimeout(() => { if (pool.get(id) === e) pool.delete(id); }, 5000);
   } else {
-    e.full = full;
+    // asked for whole when the job went out but shed since: let it go
+    e.full = full && e.wantFull ? full : null;
+    if (full && !e.full) full.close();
     e.fitBm = fit;
-    e.fullW = full.width;
-    e.fullH = full.height;
+    e.fullW = natW;
+    e.fullH = natH;
     e.status = "ready";
+    // ...or asked for whole only after the job went out: decode it again
+    if (e.wantFull && !e.full) { e.upgrade = "queued"; workerQueue.unshift(id); }
     decodedIds.add(id);
     e.resolve(e);
     decorate();
@@ -645,8 +676,10 @@ function pumpWorker() {
   while (workerInflight < 1 && workerQueue.length) {
     const id = workerQueue.shift();
     const e = pool.get(id);
-    if (!e || e.status !== "queued") continue;
-    e.status = "loading";
+    if (!e) continue;
+    if (e.status === "queued") e.status = "loading";
+    else if (e.status === "ready" && e.upgrade === "queued" && !e.full) e.upgrade = "loading";
+    else continue;
     const [sw, sh] = stageSize();
     const d = dpr();
     workerInflight++;
@@ -655,6 +688,7 @@ function pumpWorker() {
       id, url: new URL(imgURL(id), location.href).href,
       fitW: Math.max(64, Math.round(sw * d)),
       fitH: Math.max(64, Math.round(sh * d)),
+      keepFull: !!e.wantFull,
     });
   }
 }
@@ -663,7 +697,7 @@ function pumpWorker() {
 function entryFor(id, front = false) {
   let e = pool.get(id);
   if (!e) {
-    e = { id, status: "queued", full: null, fitBm: null, fullW: 0, fullH: 0 };
+    e = { id, status: "queued", full: null, fitBm: null, fullW: 0, fullH: 0, wantFull: false, upgrade: "" };
     e.promise = new Promise((res, rej) => { e.resolve = res; e.reject = rej; });
     e.promise.catch(() => {}); // avoid unhandled-rejection noise for preloads
     pool.set(id, e);
@@ -674,6 +708,33 @@ function entryFor(id, front = false) {
   }
   pumpWorker();
   return e;
+}
+
+// wantFull marks a shot whose every pixel is needed — it is zoomed past fit, or
+// about to be while zoom is carried from shot to shot. A shot already decoded
+// at fit size is decoded again, whole, at the front of the queue; until that
+// lands the fit bitmap stands in, upscaled.
+function wantFull(id) {
+  const e = entryFor(id);
+  e.wantFull = true;
+  if (e.status === "ready" && !e.full && !e.upgrade) {
+    e.upgrade = "queued";
+    const qi = workerQueue.indexOf(id);
+    if (qi >= 0) workerQueue.splice(qi, 1);
+    workerQueue.unshift(id);
+    pumpWorker();
+  }
+}
+
+// shedFull lets go of every full frame but the ones in keep. Each is ~100 MB;
+// the pool used to hold one per shot within KEEP_MARGIN, gigabytes in all.
+function shedFull(keep) {
+  for (const [id, e] of pool) {
+    if (keep.has(id)) continue;
+    e.wantFull = false;
+    if (e.upgrade === "queued") e.upgrade = "";
+    if (e.full && e.full !== viewer.full) { e.full.close(); e.full = null; }
+  }
 }
 
 function prunePool() {
@@ -693,9 +754,16 @@ function prunePool() {
 }
 
 const DECODE_AHEAD = 10;
-const KEEP_MARGIN = 12; // full-res ImageBitmaps are ~100 MB each; ±12 ≈ 2.5 GB
+const KEEP_MARGIN = 12; // fit-size bitmaps, one screenful each (full frames: see shedFull)
 
 function preload() {
+  // While zoom carries from shot to shot, the next shot either way opens
+  // zoomed: have it whole already, as it would be at fit size.
+  if (zoomMem) {
+    for (const i of [cursor + 1, cursor - 1]) {
+      if (shots[i] && shots[i].kind === "photo") wantFull(shots[i].id);
+    }
+  }
   // Queue the window around the cursor, nearest-first with a forward bias.
   for (let d = 1; d <= DECODE_AHEAD; d++) {
     for (const i of [cursor + d, cursor - d]) {
@@ -744,12 +812,13 @@ function drawInner(cv, ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, cv.width, cv.height);
-  if (!viewer.full) return;
+  if (!viewer.fitBm) return;
   const d = dpr();
   // Near fit scale, blit the pre-scaled bitmap ~1:1 — scaling the 26 MP
   // original per draw costs ~100 ms/frame on the main thread in software
-  // rendering. The full bitmap is only sampled when zoomed in (small crop).
-  if (viewer.fitBm && viewer.scale <= viewer.fit * 1.02) {
+  // rendering. The full bitmap is only sampled when zoomed in (small crop),
+  // and until it has been decoded the fit bitmap stands in, upscaled.
+  if (viewer.scale <= viewer.fit * 1.02 || !viewer.full) {
     const s = viewer.scale * (viewer.natW / viewer.fitBm.width);
     ctx.setTransform(s * d, 0, 0, s * d, viewer.tx * d, viewer.ty * d);
     ctx.imageSmoothingEnabled = true;
@@ -807,13 +876,15 @@ function clampPan() {
   viewer.ty = h <= sh ? (sh - h) / 2 : Math.min(0, Math.max(sh - h, viewer.ty));
 }
 
-function zoomedIn() { return viewer.full && viewer.scale > viewer.fit + 1e-4; }
+function zoomedIn() { return viewer.fitBm && viewer.scale > viewer.fit + 1e-4; }
 
 function applyTransform() {
   const z = zoomedIn();
   $("zoomtag").style.display = z ? "block" : "none";
   $("zoomtag").textContent = Math.round(viewer.scale * 100) + "%";
   $("stage").classList.toggle("zoomed", !!z);
+  // Zoomed past fit samples real pixels: have the full frame decoded.
+  if (z && !viewer.full && shots[cursor]) wantFull(shots[cursor].id);
   // Remember zoom so the next same-aspect photo opens identically.
   if (z) {
     const [sw, sh] = stageSize();
@@ -830,7 +901,7 @@ function applyTransform() {
 }
 
 function zoomAt(px, py, newScale) {
-  if (!viewer.full) return;
+  if (!viewer.fitBm) return;
   newScale = Math.max(viewer.fit, Math.min(8, newScale));
   const ix = (px - viewer.tx) / viewer.scale, iy = (py - viewer.ty) / viewer.scale;
   viewer.tx = px - ix * newScale;
@@ -841,7 +912,7 @@ function zoomAt(px, py, newScale) {
 }
 
 function toggleZoom(px, py) {
-  if (!viewer.full) return;
+  if (!viewer.fitBm) return;
   const [sw, sh] = stageSize();
   zoomAt(px === undefined ? sw / 2 : px, py === undefined ? sh / 2 : py,
     zoomedIn() ? viewer.fit : 1);
@@ -853,7 +924,7 @@ function toggleZoom(px, py) {
   // pointer events and makes panning impossible (esp. Firefox).
   stage.addEventListener("dragstart", e => e.preventDefault());
   stage.addEventListener("wheel", e => {
-    if (!viewer.full) return;
+    if (!viewer.fitBm) return;
     bumpGesture();
     e.preventDefault();
     const r = stage.getBoundingClientRect();
@@ -865,7 +936,7 @@ function toggleZoom(px, py) {
   const pointers = new Map();
   let pinch = null, pan = null;
   stage.addEventListener("pointerdown", e => {
-    if (!viewer.full) return;
+    if (!viewer.fitBm) return;
     e.preventDefault(); // no text selection / native drag initiation
     try { stage.setPointerCapture(e.pointerId); } catch (err) { /* capture is best-effort */ }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -907,7 +978,7 @@ function toggleZoom(px, py) {
   });
   window.addEventListener("resize", () => {
     resizeCanvas();
-    if (!viewer.full) { scheduleDraw(); return; }
+    if (!viewer.fitBm) { scheduleDraw(); return; }
     const [sw, sh] = stageSize();
     viewer.fit = Math.min(sw / viewer.natW, sh / viewer.natH, 1);
     viewer.scale = Math.max(viewer.fit, viewer.scale);
@@ -997,15 +1068,21 @@ async function boot() {
   $("ovErr").textContent = "";
   $("ovErr").style.color = "";
   shots = st.shots; decisions = st.decisions || {}; cursor = st.cursor || 0;
+  decisionsRev = st.decisionsRev || "";
   importStatus = st.import || {}; videoDirect = !!st.videoDirect;
   if (st.camera) { $("devName").textContent = st.camera; $("devChip").style.display = "inline-flex"; }
   shots.forEach((s, i) => idIndex.set(s.id, i));
   $("impDest").value = st.dest || "";
   $("impAlbum").value = st.album || "";
   buildStrip();
+  $("strip").addEventListener("scroll", scheduleThumbAttach, { passive: true });
+  window.addEventListener("resize", scheduleThumbAttach);
   resizeCanvas();
   show(cursor, false);
-  setInterval(poll, 800);
+  // Nobody reads a hidden tab's status, and each poll hands back every
+  // decision on the card: skip them while hidden, catch up on return.
+  setInterval(() => { if (!document.hidden) poll(); }, 800);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
   poll();
   syncThumbs();
 }
@@ -1045,9 +1122,46 @@ function thumbImg(i) {
   return im;
 }
 
-function attachThumb(i) {
-  if (ticks[i] && !ticks[i].querySelector("img")) ticks[i].appendChild(thumbImg(i));
-  if (cells[i] && !cells[i].querySelector("img")) cells[i].appendChild(thumbImg(i));
+/* Thumbnails go only on the strip ticks and grid cells near what is on
+   screen. A lazy <img> that has not started loading is re-tested against the
+   viewport on every rendering update, and with one per shot that test alone
+   was ~12 ms of every frame on a 10k-shot card — each scroll step, each
+   keypress, each poll. An image that has started loading drops out of the
+   test, so ones already attached simply stay. */
+function stripWindow() {
+  const strip = $("strip"), w = strip.clientWidth;
+  return [Math.max(0, Math.floor((strip.scrollLeft - w) / TICK_PITCH) - 1),
+          Math.min(ticks.length - 1, Math.ceil((strip.scrollLeft + 2 * w) / TICK_PITCH))];
+}
+
+// cells run in index order down the page: binary-search the ends of the band
+// a screen above to a screen below the grid's viewport
+function gridWindow() {
+  if (!gridOpen || !cells.length) return [0, -1];
+  const r = $("grid").getBoundingClientRect();
+  const lo = r.top - r.height, hi = r.bottom + r.height;
+  let a = 0, b = cells.length;
+  while (a < b) { const m = (a + b) >> 1; if (cells[m].getBoundingClientRect().bottom < lo) a = m + 1; else b = m; }
+  let c = a - 1, d = cells.length - 1;
+  while (c < d) { const m = (c + d + 1) >> 1; if (cells[m].getBoundingClientRect().top <= hi) c = m; else d = m - 1; }
+  return [a, c];
+}
+
+function attachVisibleThumbs() {
+  const add = (holder, i) => {
+    if (holder && thumbStates[i] === "1" && !holder.querySelector("img")) holder.appendChild(thumbImg(i));
+  };
+  const [a, b] = stripWindow();
+  for (let i = a; i <= b; i++) add(ticks[i], i);
+  const [c, d] = gridWindow();
+  for (let i = c; i <= d; i++) add(cells[i], i);
+}
+
+let thumbAttachPending = false;
+function scheduleThumbAttach() {
+  if (thumbAttachPending) return;
+  thumbAttachPending = true;
+  requestAnimationFrame(() => { thumbAttachPending = false; attachVisibleThumbs(); });
 }
 
 function refreshThumb(i) {
@@ -1073,19 +1187,18 @@ async function syncThumbs() {
         syncBadge(ticks[i], im[i] === "1");
         syncBadge(cells[i], im[i] === "1");
       }
-      if (s[i] !== "1") continue;
-      if (thumbStates[i] !== "1") attachThumb(i);
-      else if (o[i] > "1" && o[i] !== prevOrient[i]) refreshThumb(i);
+      if (s[i] === "1" && o[i] > "1" && o[i] !== prevOrient[i]) refreshThumb(i);
     }
     thumbStates = s;
+    attachVisibleThumbs();
     const eligible = s.length - (s.match(/-/g) || []).length;
     const healing = (s.match(/2/g) || []).length;
-    $("thumbProg").textContent = t.have < eligible
+    setText($("thumbProg"), t.have < eligible
       ? "TH " + t.have + "/" + eligible + (healing ? " · " + healing + " healing" : "")
-      : "";
+      : "");
     const mdEligible = o.length - (o.match(/-/g) || []).length;
     const mdKnown = mdEligible - (o.match(/0/g) || []).length;
-    $("metaProg").textContent = mdKnown < mdEligible ? "MD " + mdKnown + "/" + mdEligible : "";
+    setText($("metaProg"), mdKnown < mdEligible ? "MD " + mdKnown + "/" + mdEligible : "");
     notePollOK();
   } catch (e) { notePollError("thumbs", e); }
   if (!s || s.includes("0") || orientStates.includes("0") || immichStates.includes("-"))
@@ -1142,7 +1255,6 @@ function buildGrid() {
     c.dataset.i = i;                       // shot index for hit-testing
     c.onclick = () => nav(i);
     c.ondblclick = () => { nav(i); toggleGrid(false); };
-    if (thumbStates[i] === "1") c.appendChild(thumbImg(i));
     if (immichStates[i] === "1") c.appendChild(upBadge());
     frag.appendChild(c);
     cells[i] = c;
@@ -1154,6 +1266,7 @@ function buildGrid() {
   let hintTimer = null;
   $("grid").addEventListener("scroll", () => {
     positionScrub();
+    scheduleThumbAttach();
     clearTimeout(hintTimer);
     hintTimer = setTimeout(() => {
       const idx = visibleCenterShot();
@@ -1185,7 +1298,7 @@ function setCols(n) {
   gridColsN = Math.min(8, Math.max(2, n));
   localStorage.setItem("gridCols", gridColsN);
   applyCols();
-  if (gridOpen) { layoutScrub(); if (cells[cursor]) cells[cursor].scrollIntoView({ block: "center" }); }
+  if (gridOpen) { layoutScrub(); if (cells[cursor]) cells[cursor].scrollIntoView({ block: "center" }); scheduleThumbAttach(); }
 }
 
 /* ── date scrubber ─────────────────────────────────────────── */
@@ -1280,6 +1393,7 @@ function toggleGrid(open = !gridOpen) {
     decorate();
     if (cells[cursor]) cells[cursor].scrollIntoView({ block: "center" });
     requestAnimationFrame(layoutScrub);
+    scheduleThumbAttach();
   } else {
     show(cursor, false); // mount the shot the grid landed on
   }
@@ -1324,21 +1438,21 @@ function buildStrip() {
 /* ── render ───────────────────────────────────────────────── */
 function decorate() {
   const s = shots[cursor], d = decisions[s.id] || "";
-  $("counter").innerHTML = "<b>" + String(cursor + 1).padStart(4, "0") + "</b>/" + String(shots.length).padStart(4, "0");
+  setHTML($("counter"), "<b>" + String(cursor + 1).padStart(4, "0") + "</b>/" + String(shots.length).padStart(4, "0"));
   const sz = humanSize(s.size);
-  $("filename").innerHTML = '<span class="folder">' + s.folder + " / </span>" + s.base +
-    " <span class=\"folder\">" + Object.keys(s.files).sort().join("+") + (sz ? " · " + sz : "") + "</span>";
+  setHTML($("filename"), '<span class="folder">' + s.folder + " / </span>" + s.base +
+    " <span class=\"folder\">" + Object.keys(s.files).sort().join("+") + (sz ? " · " + sz : "") + "</span>");
   $("stage").classList.toggle("keep", d === "keep");
   $("stage").classList.toggle("reject", d === "reject");
   const badge = $("badge");
-  badge.className = "badge " + d;
-  badge.textContent = d.toUpperCase();
+  if (badge.className !== "badge " + d) badge.className = "badge " + d;
+  setText(badge, d.toUpperCase());
 
   let keep = 0, rej = 0;
   for (const id in decisions) decisions[id] === "keep" ? keep++ : rej++;
-  $("cKeep").textContent = "K " + keep;
-  $("cReject").textContent = "R " + rej;
-  $("cUndecided").textContent = "U " + (shots.length - keep - rej);
+  setText($("cKeep"), "K " + keep);
+  setText($("cReject"), "R " + rej);
+  setText($("cUndecided"), "U " + (shots.length - keep - rej));
 
   // Incremental class updates: rewriting 19k classNames per keystroke costs
   // ~60 ms of style recalc and was the residual per-navigation lag.
@@ -1353,7 +1467,7 @@ function decorate() {
   // Move the cursor overlay and center the strip — pure arithmetic, no DOM
   // reads that would force a layout flush over 19k dirtied ticks.
   const sc = $("stripCursor");
-  if (sc) sc.style.transform = "translateX(" + (cursor * TICK_PITCH) + "px)";
+  if (sc) setStyle(sc, "transform", "translateX(" + (cursor * TICK_PITCH) + "px)");
   if (cursor !== lastScrolledCursor) {
     const strip = $("strip");
     strip.scrollLeft = Math.max(0, 14 + cursor * TICK_PITCH + 12 - strip.clientWidth / 2);
@@ -1423,11 +1537,19 @@ function show(i, pushCursor = true) {
       });
     }
   }
+  // Full frames: the shot on screen and the one just left (flicking back to
+  // compare stays instant), plus the neighbours preload asks for while zoomed.
+  if (s.id !== curShown) { prevShown = curShown; curShown = s.id; }
+  const keepFull = new Set([s.id]);
+  if (prevShown) keepFull.add(prevShown);
+  if (zoomMem) for (const j of [i - 1, i + 1]) if (shots[j]) keepFull.add(shots[j].id);
+  shedFull(keepFull);
   decorate();
   preload();
   prunePool();
   if (pushCursor) api("/api/cursor", { index: i }).catch(() => {});
 }
+let curShown = "", prevShown = "";
 
 /* Videos stream directly on the dir backend; on the cli backend they must be
    pulled to the buffer first, and only on an explicit keypress so navigating
@@ -1471,6 +1593,7 @@ async function decide(decision) {
   if (!s) return;
   undoStack.push({ index: cursor, prev: decisions[s.id] || "" });
   if (decision) decisions[s.id] = decision; else delete decisions[s.id];
+  editedDecisions();
   decorate();
   try { await api("/api/decision", { id: s.id, decision: decision || "clear" }); }
   catch (e) { toast("save failed: " + e.message); }
@@ -1484,6 +1607,7 @@ async function undo() {
     try {
       await api("/api/decisions", { ids: u.batch, decision: "keep" });
       for (const id of u.batch) decisions[id] = "keep";
+      editedDecisions();
       decorate();
       toast("restored " + u.batch.length + " keeps");
     } catch (e) {
@@ -1494,6 +1618,7 @@ async function undo() {
   }
   const s = shots[u.index];
   if (u.prev) decisions[s.id] = u.prev; else delete decisions[s.id];
+  editedDecisions();
   try { await api("/api/decision", { id: s.id, decision: u.prev || "clear" }); }
   catch (e) { toast("save failed: " + e.message); }
   nav(u.index);
@@ -1540,6 +1665,7 @@ async function clearKeeps(fromButton) {
   try {
     const r = await api("/api/clearkeeps", {});
     for (const id of r.cleared) delete decisions[id];
+    editedDecisions();
     if (r.cleared.length) undoStack.push({ batch: r.cleared });
     decorate();
     toast("cleared " + r.cleared.length + " keeps — U to undo");
@@ -1558,21 +1684,25 @@ function nextUndecided() {
 /* ── sync badge ───────────────────────────────────────────── */
 function updateSyncBadge(sync) {
   const el = $("syncBadge");
-  if (!sync || !sync.enabled) { el.style.display = "none"; return; }
-  el.style.display = "";
+  if (!sync || !sync.enabled) { setStyle(el, "display", "none"); return; }
+  setStyle(el, "display", "");
+  let text, title;
   if (sync.error) {
-    el.textContent = "SYNC ⚠"; el.title = "sync error: " + sync.error;
+    text = "SYNC ⚠"; title = "sync error: " + sync.error;
   } else if (sync.pending > 0) {
-    el.textContent = "SYNC ↑" + sync.pending; el.title = sync.pending + " change(s) pending upload";
+    text = "SYNC ↑" + sync.pending; title = sync.pending + " change(s) pending upload";
   } else {
-    el.textContent = "SYNCED"; el.title = "in sync with the server";
+    text = "SYNCED"; title = "in sync with the server";
   }
+  setText(el, text);
+  if (el.title !== title) el.title = title;
 }
 
 /* ── status poll ──────────────────────────────────────────── */
 async function poll() {
   try {
-    const st = await api("/api/status");
+    const edits = localEdits;
+    const st = await api("/api/status" + (decisionsRev ? "?decisionsRev=" + encodeURIComponent(decisionsRev) : ""));
     fetchStates = st.fetch || {};
     importStatus = st.import || {};
     // "keep" is a queue: say what this run would actually send, and only offer
@@ -1580,18 +1710,23 @@ async function poll() {
     const pend = st.pending;
     lastPending = pend || null;
     if (pend) {
-      $("impPending").textContent = pend.imported
+      setText($("impPending"), pend.imported
         ? pend.shots + " shots  (" + pend.imported + " already imported — skipped)"
-        : pend.shots + " shots";
-      $("impReimportRow").style.display = pend.imported ? "" : "none";
+        : pend.shots + " shots");
+      setStyle($("impReimportRow"), "display", pend.imported ? "" : "none");
     }
     videoStreaming = !!st.streaming;
     // Cross-device sync: the engine's decision map is authoritative (it folds in
-    // decisions pulled from other devices), so adopt it wholesale each poll.
-    if (st.decisions) decisions = st.decisions;
+    // decisions pulled from other devices), so adopt it wholesale when it comes.
+    // An edit made while this poll was out is newer than its answer: the next
+    // poll, revision forgotten, brings the map with that edit in it.
+    if (edits === localEdits) {
+      if (st.decisions) decisions = st.decisions;
+      decisionsRev = st.decisionsRev || "";
+    }
     updateSyncBadge(st.sync);
-    $("camSick").textContent = st.bulkSick ? "CAMERA SICK · POWER-CYCLE"
-      : st.partSick ? "CAMERA PARTIAL-READS SICK · POWER-CYCLE" : "";
+    setText($("camSick"), st.bulkSick ? "CAMERA SICK · POWER-CYCLE"
+      : st.partSick ? "CAMERA PARTIAL-READS SICK · POWER-CYCLE" : "");
     decorate();
     renderImport();
     preload();
